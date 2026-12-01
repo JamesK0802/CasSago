@@ -1,7 +1,6 @@
 import '@angular/compiler';
 import {it} from 'vitest';
 import {mkdirSync,writeFileSync} from 'node:fs';
-import {GUIDE_REFERENCE,GUIDE_TRY_REFERENCE,GUIDE_GRNA} from '../../src/app/components/tutorial-guide/module-examples';
 import {findGrnaCutSite} from '../../src/app/workers/core/classifier';
 import {designSangerPrimers,exactBindingSites} from '../../src/app/workers/core/sanger-primer-designer';
 import {SANGER_DEFAULTS} from '../../src/app/models/sanger-design';
@@ -12,7 +11,11 @@ import {reverseComplement} from '../../src/app/utils/biology.utils';
 import {sangerAnnotationViews} from '../../src/app/utils/sanger-annotation';
 import {rawSeparatedGroupTrace} from '../../src/app/components/sanger-chromatogram/sanger-raw-group-trace';
 const run=process.env.CASSAGO_CPC_TRY==='1'?it:it.skip;
-run.each([['CPC',GUIDE_REFERENCE],['TRY',GUIDE_TRY_REFERENCE]])('benchmark original CasMango %s reference and target', (name,sequence)=>{
+run.each(['CPC','TRY'])('benchmark original CasMango %s reference and target',async name=>{
+ // This optional probe depends on an archived tutorial that is outside the product checkout.
+ const modulePath='../../src/app/components/tutorial-guide/module-examples.ts';
+ const {GUIDE_REFERENCE,GUIDE_TRY_REFERENCE,GUIDE_GRNA}=await import(/* @vite-ignore */ new URL(modulePath,import.meta.url).href);
+ const sequence=name==='CPC'?GUIDE_REFERENCE:GUIDE_TRY_REFERENCE;
  const cutInfo=findGrnaCutSite(sequence,GUIDE_GRNA),cut=cutInfo.cut_site,dir='../benchmarks/cpc-try/'+name;mkdirSync(dir,{recursive:true});writeFileSync(dir+'/reference.fasta','>'+name+'\n'+sequence+'\n');
  const reference={name,sequence,cuts:[cut]},settings={...SANGER_DEFAULTS,workflow:'standard-pcr' as const,primerMin:20,primerMax:20,readEnd:1000},design=designSangerPrimers([reference],settings);let seed=name==='CPC'?202611301:202611302;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
  let data:any,mode='designed PCR product',designError='';
