@@ -1,10 +1,38 @@
-/** Integrate the entire base cycle between adjacent PLOC midpoints.
- * The same photon-area observation is used for measured and constructed reads. */
-import type {SangerTrace} from '../../models/sanger-analysis';
+import {TRACE_BASES,type SangerTrace} from '../../models/sanger-analysis';
+
+/** Integrate background-subtracted fluorescence between adjacent PLOC
+ * midpoints, with the same piecewise-linear signal for each trace. */
 export function cycleFluorescence(trace:SangerTrace,background:number[]){
- const areas:number[][]=[],strength:number[]=[],vectors:number[][]=[];
- for(let i=0;i<trace.peaks.length;i++){const p=trace.peaks[i],left=i?trace.peaks[i-1]:p-12,right=i+1<trace.peaks.length?trace.peaks[i+1]:p+12,a=Math.max(0,(p+left)/2),b=Math.min(trace.channels.A.length-1,(p+right)/2);
-  const values=['A','C','G','T'].map((base,k)=>{const y=trace.channels[base as keyof SangerTrace['channels']];let total=0;for(let j=Math.floor(a);j<b;j++){const lo=Math.max(a,j),hi=Math.min(b,j+1),yl=y[j]+(y[j+1]-y[j])*(lo-j)-background[k],yh=y[j]+(y[j+1]-y[j])*(hi-j)-background[k];total+=(Math.max(0,yl)+Math.max(0,yh))*(hi-lo)/2;}return total;}),sum=values.reduce((n,v)=>n+v,0);areas.push(values);strength.push(sum);vectors.push(values.map(v=>sum?v/sum:0));
+ const areas:number[][]=[];
+ const strength:number[]=[];
+ const vectors:number[][]=[];
+ for(const [cycle,peak] of trace.peaks.entries()){
+  const left=cycle?trace.peaks[cycle-1]:peak-12;
+  const right=cycle+1<trace.peaks.length?trace.peaks[cycle+1]:peak+12;
+  const start=Math.max(0,(peak+left)/2);
+  const end=Math.min(trace.channels.A.length-1,(peak+right)/2);
+  const values=TRACE_BASES.map((base,index)=>{
+   const channel=trace.channels[base];
+   let area=0;
+   for(let sample=Math.floor(start);sample<end;sample++){
+    const lo=Math.max(start,sample),hi=Math.min(end,sample+1);
+    const slope=channel[sample+1]-channel[sample];
+    const from=channel[sample]+slope*(lo-sample)-background[index];
+    const to=channel[sample]+slope*(hi-sample)-background[index];
+    const width=hi-lo;
+    if(from>=0&&to>=0)area+=(from+to)*width/2;
+    else {
+     // A crossing leaves a triangle over only the positive part of the segment.
+     const positive=Math.max(from,to);
+     if(positive>0)area+=positive*(positive/Math.abs(to-from))*width/2;
+    }
+   }
+   return area;
+  });
+  const total=values.reduce((sum,value)=>sum+value,0);
+  areas.push(values);
+  strength.push(total);
+  vectors.push(values.map(value=>total?value/total:0));
  }
  return{areas,strength,vectors};
 }
