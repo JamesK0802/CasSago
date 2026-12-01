@@ -94,6 +94,57 @@ fn status_to_string(status: SolverStatus) -> String {
     }
 }
 
+fn qdldl_settings(settings: &SolverSettings) -> DefaultSettings<f64> {
+    let time_limit = if settings.time_limit.is_infinite() {
+        1e10 // ~317 years, effectively infinite
+    } else {
+        settings.time_limit
+    };
+
+    let mut solver_settings = DefaultSettingsBuilder::default()
+        .verbose(settings.verbose)
+        .max_iter(settings.max_iter)
+        .time_limit(time_limit)
+        .tol_gap_abs(settings.tol_gap_abs)
+        .tol_gap_rel(settings.tol_gap_rel)
+        .build()
+        .unwrap();
+    solver_settings.max_threads = 1;
+    solver_settings.direct_solve_method = "qdldl".to_string();
+    solver_settings.tol_feas = settings.tol_gap_abs.min(1e-8);
+    solver_settings.reduced_tol_gap_abs = settings.tol_gap_abs.min(1e-10);
+    solver_settings.reduced_tol_gap_rel = settings.tol_gap_rel.min(1e-10);
+    solver_settings.reduced_tol_feas = settings.tol_gap_abs.min(1e-10);
+
+    solver_settings
+}
+
+fn extract_solution(solver: &DefaultSolver, n: usize, m: usize) -> SolveResult {
+    let solution = &solver.solution;
+    let info = &solver.info;
+
+    SolveResult {
+        status: status_to_string(solution.status),
+        obj_val: if solution.status == SolverStatus::Solved {
+            Some(solution.obj_val)
+        } else {
+            None
+        },
+        x: if solution.x.len() == n && solution.x.iter().all(|v| v.is_finite()) {
+            Some(solution.x.clone())
+        } else {
+            None
+        },
+        z: if solution.z.len() == m && solution.z.iter().all(|v| v.is_finite()) {
+            Some(solution.z.clone())
+        } else {
+            None
+        },
+        solve_time: info.solve_time,
+        iterations: info.iterations,
+    }
+}
+
 /// Solve a conic optimization problem.
 ///
 /// Problem form:
@@ -174,27 +225,7 @@ pub fn solve(
     // Build cones
     let cones = build_cones(&cone_spec);
 
-    // Use a large but finite time_limit instead of infinity (WASM compatibility)
-    let time_limit = if settings.time_limit.is_infinite() {
-        1e10 // ~317 years, effectively infinite
-    } else {
-        settings.time_limit
-    };
-
-    let mut solver_settings = DefaultSettingsBuilder::default()
-        .verbose(settings.verbose)
-        .max_iter(settings.max_iter)
-        .time_limit(time_limit)
-        .tol_gap_abs(settings.tol_gap_abs)
-        .tol_gap_rel(settings.tol_gap_rel)
-        .build()
-        .unwrap();
-    solver_settings.max_threads = 1;
-    solver_settings.direct_solve_method = "qdldl".to_string();
-    solver_settings.tol_feas = settings.tol_gap_abs.min(1e-8);
-    solver_settings.reduced_tol_gap_abs = settings.tol_gap_abs.min(1e-10);
-    solver_settings.reduced_tol_gap_rel = settings.tol_gap_rel.min(1e-10);
-    solver_settings.reduced_tol_feas = settings.tol_gap_abs.min(1e-10);
+    let solver_settings = qdldl_settings(&settings);
 
     // Use panic::catch_unwind to handle panics gracefully
     let solve_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -202,30 +233,7 @@ pub fn solve(
         let mut solver = DefaultSolver::new(&p, q, &a, b, &cones, solver_settings).expect("Valid conic dimensions and settings");
         solver.solve();
 
-        // Extract solution
-        let solution = &solver.solution;
-        let info = &solver.info;
-
-        SolveResult {
-            status: status_to_string(solution.status),
-            obj_val: if solution.status == SolverStatus::Solved {
-                Some(solution.obj_val)
-            } else {
-                None
-            },
-            x: if solution.x.len() == n && solution.x.iter().all(|v| v.is_finite()) {
-                Some(solution.x.clone())
-            } else {
-                None
-            },
-            z: if solution.z.len() == m && solution.z.iter().all(|v| v.is_finite()) {
-                Some(solution.z.clone())
-            } else {
-                None
-            },
-            solve_time: info.solve_time,
-            iterations: info.iterations,
-        }
+        extract_solution(&solver, n, m)
     }));
 
     let result = match solve_result {
@@ -262,4 +270,47 @@ pub fn test_wasm() -> String {
 #[wasm_bindgen]
 pub fn version() -> String {
     "clarabel-wasm 0.1.0".to_string()
+}
+
+/// Cache the immutable sparse data and symbolic factorization for linear
+/// objectives on the same conic domain. The JS caller verifies each witness.
+#[wasm_bindgen]
+pub struct LinearBatchSolver {
+    solver: DefaultSolver,
+    n: usize,
+    m: usize,
+}
+
+#[wasm_bindgen]
+impl LinearBatchSolver {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        q: &[f64], a_col_ptr: &[u32], a_row_idx: &[u32], a_values: &[f64],
+        b: &[f64], n: u32, m: u32, cones_json: &str, settings_json: &str,
+    ) -> Result<LinearBatchSolver, JsValue> {
+        let n = n as usize;
+        let m = m as usize;
+        let matrix = CscMatrix::new(
+            m, n, a_col_ptr.iter().map(|&x| x as usize).collect(),
+            a_row_idx.iter().map(|&x| x as usize).collect(), a_values.to_vec(),
+        );
+        let cones = build_cones(&serde_json::from_str(cones_json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?);
+        let settings: SolverSettings = serde_json::from_str(settings_json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let config = qdldl_settings(&settings);
+        let solver = DefaultSolver::new(&CscMatrix::zeros((n,n)), q, &matrix, b, &cones, config)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(Self { solver, n, m })
+    }
+
+    pub fn run(&mut self) -> Result<JsValue, JsValue> {
+        self.solver.solve();
+        serde_wasm_bindgen::to_value(&extract_solution(&self.solver, self.n, self.m))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn update_cost(&mut self, q: &[f64]) -> Result<(), JsValue> {
+        self.solver.update_q(&q.to_vec()).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
 }

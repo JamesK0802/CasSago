@@ -204,7 +204,7 @@ export function* marginalSangerSteps(input:SignalPathInput,progress:(s:string)=>
     if(!pointReport&&batchBounds&&!belowReporting&&index>batchedThrough){
      const forms:LinearTerm[][]=[];
      batchedThrough=index;
-     while(batchedThrough<families.length&&forms.length<2){
+     while(batchedThrough<families.length&&forms.length<4){
       const family=families[batchedThrough++];
       if(!family.belowReporting)forms.push(family.g.mass);
      }

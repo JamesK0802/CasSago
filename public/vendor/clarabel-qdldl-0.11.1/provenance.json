@@ -8,9 +8,11 @@
   "buildSource": "tools/clarabel-wasm-fast",
   "acceptance": "Explicit linear queries only. Independently verify every ORIGINAL row/cone/box and original global dual gap <=1e-7. Otherwise use established FAER runtime. Inference fits remain on FAER.",
   "files": {
-    "clarabel.mjs": "a8c30b2668bdfd8d95ef14edcc78626d7e0f6cdcb45aadddc139fbde89f6be1f",
-    "clarabel_wasm_bg.wasm": "f74afa018913086872603d876687febb105f7f1bd1f9ba314d7e3d47bfc8234d",
+    "clarabel.mjs": "bc4cd200fc576b2962fc700de5723ffa0437cddf8c645d70bc580e019bfbfbc5",
+    "clarabel_wasm_bg.wasm": "68dcea5558f6ee6f229c25bc556b30ed8cfd534e1ef40243d14f6f1e34079e08",
     "LICENSE.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
   },
-  "runtimeGlueChange": "Allow the analysis worker to release the linear memory after a request and lazily instantiate the same compiled module on the next solve."
+  "runtimeGlueChange": "Allow the analysis worker to release the linear memory after a request and lazily instantiate the same compiled module on the next solve.",
+  "releaseOptimization": 3,
+  "linearBatch": "Optional prepared linear objectives on identical geometry within one child worker. Every witness is checked by the parent before use."
 }

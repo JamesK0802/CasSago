@@ -14,3 +14,8 @@ Cargo.lock pins the build dependencies. Unlike the established FAER build, this 
 The application uses this optional module for explicit linear queries. Every result must pass the unchanged original primal and global dual checks at1e-7. Failure invokes the established FAER kernel; a timed-out primary is skipped for the remaining queries on that unchanged geometry. Default inference and quadratic representative objectives remain on FAER. If the optional fast module cannot initialize, the established kernel remains usable. No allele, variable, row, cone, or noise allowance is removed by this numerical selection.
 
 This is single-thread browser WASM. Native development and multi-worker endpoint batches are separate experiments; their wall times are not browser latency.
+
+A bound worker can prepare a purely linear conic problem once and replace its
+objective between requests on the same CSC geometry. Clarabel reinitializes
+each solve. The parent verifies every proposed witness against the original
+program and reuses the existing fresh and FAER fallback paths on failure.
