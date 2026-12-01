@@ -9,6 +9,7 @@ import {parseSangerTrace} from '../../src/app/utils/sanger-trace';
 import {analyzeAutomaticSanger} from '../../src/app/workers/core/sanger-automatic';
 import {marginalModelDiagnostics} from '../../src/app/workers/core/sanger-marginal-engine';
 import {marginalViolation,MarginalLinearSolver} from '../../src/app/workers/core/sanger-marginal-lp';
+import {regionalLengthInitialization} from '../../src/app/workers/core/sanger-regional-length-fit';
 const root=process.env.CASSAGO_SHORT_FLANK_AUDIT;
 function fixture(){const primer='ACGTCGTAGCTAGGATCCGA',cuts=[143,184,225];let seed=83172;const dna=()=>Array.from({length:324},()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return 'ACGT'[seed>>>30];}).join('');return{primer,amplicons:cuts.map((cut,h)=>({name:'Reference '+(h+1),sequence:primer+dna(),cuts:[primer.length+cut]}))};}
 async function run(scramble:boolean){
@@ -24,3 +25,10 @@ it('accepts a valid 3-reference WT counterexample despite28<62 dimensional heuri
 it('still rejects corrupted measured flanks through original model checks, not the old hypothesis-count guard',async()=>{
  const {row,error,stop}=await run(true);expect(error).toBeDefined();expect(error).not.toBe(stop);expect(String(error)).not.toContain('Insufficient invariant flank');expect(row.stages).toContain('Fitting invariant-flank length proportions');expect(row.captured).toBeUndefined();
 },600000);
+
+it('reports a held-out-only flank before trying to fit an empty training set',()=>{
+ const positions=[10,11,12,13,14];
+ const column=positions.flatMap(()=>[1,0,0,0]);
+ expect(()=>regionalLengthInitialization([{classes:[{reference:0,size:0,column}],observed:column}],
+  [positions],[1],.01)).toThrow(/Target 1 has 0 training cycles and 5 held-out cycles/);
+});

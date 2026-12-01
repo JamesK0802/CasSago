@@ -25,5 +25,15 @@ export function calibrateControlMixture(sequences:string[],positions:number[],co
   if(Math.abs(previous-loss)<=1e-12*Math.max(1,previous===Infinity?loss:previous)){converged=true;iterations++;break;}
   previous=loss;
  }
- return{shares,means,converged,iterations};
+ // Equal fitted control columns permit an exchange of mass with zero change
+ // in predicted fluorescence. Retain the fit but expose that ambiguity.
+ const seen = new Map<string, number>();
+ const aliasedReferences = sequences.map(() => false);
+ for (const [index, code] of codes.entries()) {
+  const signature = JSON.stringify(code.map(base => means[base] ?? [0, 0, 0, 0]));
+  const peer = seen.get(signature);
+  if (peer === undefined) seen.set(signature, index);
+  else aliasedReferences[index] = aliasedReferences[peer] = true;
+ }
+ return{shares,means,converged,iterations,aliasedReferences};
 }

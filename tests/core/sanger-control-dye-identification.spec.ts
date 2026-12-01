@@ -14,3 +14,14 @@ it('uses WT monochromatic cycles to identify dye spectra independently of refere
 });
 
 it('does not treat a missing pure-control measurement as a zero dye response',()=>{const fit=calibrateControlMixture(['AACCGGTT'],Array.from({length:8},(_,i)=>i),[[0,0,0,0],[1,0,0,0],[0,1,0,0],[0,1,0,0],[0,0,1,0],[0,0,1,0],[0,0,0,1],[0,0,0,1]]);expect(fit.means).toEqual([0,1,2,3].map(b=>[0,1,2,3].map(d=>Number(b===d))));});
+
+it('flags only identical WT columns while preserving the identifiable combined share',()=>{
+ const positions=Array.from({length:8},(_,i)=>i);
+ const sequences=['ACGTACGT','ACGTACGT','ACGTTCGT'];
+ const control=positions.map(p=>Array.from('ACGT',base=>
+  .5*Number(sequences[0][p]===base)+.5*Number(sequences[2][p]===base)));
+ const fit=calibrateControlMixture(sequences,positions,control);
+ expect(fit.aliasedReferences).toEqual([true,true,false]);
+ expect(Math.abs(fit.shares[0]+fit.shares[1]-.5)).toBeLessThanOrEqual(1e-7);
+ expect(Math.abs(fit.shares[2]-.5)).toBeLessThanOrEqual(1e-7);
+});
