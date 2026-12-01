@@ -3,6 +3,7 @@ import {CommonModule} from '@angular/common';import {FormsModule} from '@angular
 import {findGrnaCutSite,extractWindow,cutIndexInWindow} from '../../workers/core/classifier';
 import {findHomoeologGuideSite,homoeologSimilarity,projectHomoeologPosition,HomoeologGuideMatch} from '../../workers/core/homoeolog';
 import {ReferenceMatcher as SequenceMatcher,ReferenceComparison,compareReferences,rememberComparison,setComparisonCacheLimit} from '../../workers/core/reference-comparison';
+import {WINDOW_CHECK_PHRED, type SangerBaseCalls, type TraceWindowRequest, type TraceWindowResult} from '../../workers/core/sanger-trace-similarity';
 export interface ExtractedWindowItem {
   /** Stable FormArray position used internally; names may be edited or duplicated. */
   geneIndex: number;
@@ -92,12 +93,17 @@ export interface HomoeologOverview {
 export class SangerWindowCheckComponent implements OnChanges,OnDestroy {
 
  @Input() references:{name:string;sequence:string;targets:string;mode:'cuts'|'guides';uiTargets?:{name:string;value:string}[]}[]=[];
+ @Input() control:SangerBaseCalls|null=null;
+ @Input() sample:SangerBaseCalls|null=null;
+ @Input() sequencingPrimer='';
+ readonly traceMinimumPhred = WINDOW_CHECK_PHRED;
  @Input() customWindowEnabled=false;@Input() customWindowLeft=45;@Input() customWindowRight=45;@Input() windowCheckSize=90;
  @Output() close=new EventEmitter<void>();showWindowCheck=true;homoeologMode=true;
  isCalculatingWindowCheck=false;windowCheckError='';extractedWindows:ExtractedWindowItem[]=[];similarityMatrix:number[][]=[];homoeologOverviews:HomoeologOverview[]=[];
+ traceWindowResults:TraceWindowResult[][]=[];
  selectedPairRowIndex:number|null=null;selectedPairColIndex:number|null=null;selectedPairComparison:PairwiseComparisonData|null=null;
  private homoeologAnchorByGroup=new Map<string,number>();private windowCheckTimer?:ReturnType<typeof setTimeout>;private windowCheckRevision=0;
- private referenceCheckWorker?:Worker;private referenceRequestId=0;private referenceRequests=new Map<number,{resolve:()=>void;reject:(error:Error)=>void}>();
+ private referenceCheckWorker?:Worker;private referenceRequestId=0;private referenceRequests=new Map<number,{resolve:(traceResults:TraceWindowResult[])=>void;reject:(error:Error)=>void}>();
  isDraggingScroll=false;startX=0;scrollLeft=0;
  constructor(private cdr:ChangeDetectorRef){}
  private get genes(){return this.references.map((row,i)=>({gene_name:row.name,gene_reference:row.sequence,homoeolog_group:'Homoeolog 1',geneTargets:(row.uiTargets||row.targets.split(/[,;\s]+/).filter(Boolean).map((value,t)=>({name:'T'+(t+1),value}))).map(t=>({target_id:t.name,gRNA:t.value,...(row.mode==='cuts'?{importedCut:Number(t.value)}:{})}))}));}
@@ -338,9 +344,22 @@ export class SangerWindowCheckComponent implements OnChanges,OnDestroy {
         if (revision !== this.windowCheckRevision) return;
         const sequenceSets = [extracted.map(item => item.sequence),
           this.homoeologMode ? genesFormVal.map((gene: any) => String(gene.gene_reference || '').replace(/\s+/g, '').toUpperCase()) : []];
-        await this.prepareReferenceComparisons(sequenceSets);
+        const traceRequest: TraceWindowRequest = {
+          primer: this.sequencingPrimer,
+          traces: [],
+          references: genesFormVal.map((gene: any, geneIndex: number) => ({
+            sequence: String(gene.gene_reference || '').replace(/\s+/g, '').toUpperCase(),
+            windows: extracted.flatMap((item, index) => item.geneIndex === geneIndex && item.cutSiteIndex >= 0
+              ? [{index, start: item.winStart!, end: item.winStart! + item.sequence.length}] : []),
+          })).filter((reference: TraceWindowRequest['references'][number]) => reference.windows.length),
+        };
+        for (const [label, read] of [['WT', this.control], ['Edited', this.sample]] as const) {
+          if (read) traceRequest.traces.push({label, read: {sequence: read.sequence, quality: read.quality}});
+        }
+        const traceResults = await this.prepareReferenceComparisons(sequenceSets, traceRequest);
         if (revision !== this.windowCheckRevision) return;
         this.extractedWindows = extracted;
+        this.traceWindowResults = extracted.map((_, index) => traceResults.filter(result => result.index === index));
         const n = extracted.length;
         const matrix: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
 
@@ -370,7 +389,7 @@ export class SangerWindowCheckComponent implements OnChanges,OnDestroy {
     }, 150);
   }
 
-  private prepareReferenceComparisons(sequenceSets: string[][]): Promise<void> {
+  private prepareReferenceComparisons(sequenceSets: string[][], traceRequest: TraceWindowRequest): Promise<TraceWindowResult[]> {
     if (!this.referenceCheckWorker) {
       this.referenceCheckWorker = new Worker(new URL('../../workers/reference-check.worker', import.meta.url), { type: 'module' });
       this.referenceCheckWorker.onmessage = ({ data }) => {
@@ -380,7 +399,7 @@ export class SangerWindowCheckComponent implements OnChanges,OnDestroy {
         if (data.error) request.reject(new Error(data.error));
         else {
           for (const [key, result] of data.results as [string, ReferenceComparison][]) rememberComparison(key, result);
-          request.resolve();
+          request.resolve(data.traceResults ?? []);
         }
       };
       this.referenceCheckWorker.onerror = () => {
@@ -398,7 +417,7 @@ export class SangerWindowCheckComponent implements OnChanges,OnDestroy {
     setComparisonCacheLimit(pairs.length * 2);
     return new Promise((resolve, reject) => {
       this.referenceRequests.set(id, { resolve, reject });
-      this.referenceCheckWorker!.postMessage({ id, pairs });
+      this.referenceCheckWorker!.postMessage({ id, pairs, traceRequest });
     });
   }
 

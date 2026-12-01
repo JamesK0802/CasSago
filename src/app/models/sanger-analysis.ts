@@ -32,6 +32,7 @@ export interface SangerMarginalCandidate {fractionRangeKind?:'conservative-outer
 export interface SangerMarginalPage {groupId:string;cursor:number;nextCursor:number|null;previousCursor:number|null;pageSize:10;resolution:number;candidates:SangerMarginalCandidate[];complete:boolean;exhausted:boolean;seconds:number;message?:string}
 export interface SangerTruthRetrieval {method:'joint-family-profile-retrieval';seconds:number;checks:{reference:string;target:number;familyId:string;status:'retrieved'|'not-retrieved'|'incomplete';profiles:{sequenceKey:string;expectedFraction:number;estimatedFraction?:number}[];seconds:number;reason?:string}[];}
 export interface SangerAnalysisResult {
+  marginalReport?:'fitted-points';
   substitutionSummaries?:SangerSubstitutionSummary[];
   marginalGroups?:SangerMarginalGroup[];
   stageTimings?:{stage:string;seconds:number}[];

@@ -233,6 +233,10 @@ let WASM_VECTOR_LEN = 0;
  * @returns {any}
  */
 export function solve(p_col_ptr, p_row_idx, p_values, q, a_col_ptr, a_row_idx, a_values, b, n, m, cone_spec_json, settings_json) {
+    // Reuse the compiled module after the worker releases its previous heap.
+    if (wasm === undefined && __wbg_init.__wbindgen_wasm_module !== undefined) {
+        initSync({ module: __wbg_init.__wbindgen_wasm_module });
+    }
     const ptr0 = passArray32ToWasm0(p_col_ptr, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passArray32ToWasm0(p_row_idx, wasm.__wbindgen_malloc);
@@ -466,6 +470,18 @@ async function __wbg_init(module_or_path) {
     const { instance, module } = await __wbg_load(await module_or_path, imports);
 
     return __wbg_finalize_init(instance, module);
+}
+
+// Linear memory only grows within an instance. Drop the instance and every
+// cached memory view while keeping the immutable compiled module for reuse.
+export function releaseSolverMemory(minimumBytes = 0) {
+    if (wasm === undefined || wasm.memory.buffer.byteLength < minimumBytes) return false;
+    wasm = undefined;
+    cachedDataViewMemory0 = null;
+    cachedFloat64ArrayMemory0 = null;
+    cachedUint32ArrayMemory0 = null;
+    cachedUint8ArrayMemory0 = null;
+    return true;
 }
 
 export { initSync };

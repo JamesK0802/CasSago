@@ -6,7 +6,7 @@ import { reverseComplement } from '../../utils/biology.utils';
 import { SangerAnalysisResult, SangerAnalysisSettings, SangerTrace, SangerVariant, TraceAlignment, TraceAlignmentColumn, TracePlot, TRACE_BASES, TraceBase } from '../../models/sanger-analysis';
 
 /** Smith–Waterman local alignment with a linear gap penalty; no N matches. */
-export function alignTraceSequence(reference:string,query:string):{score:number;identity:number;columns:TraceAlignmentColumn[]} {
+export function alignTraceSequence(reference:string,query:string, maskUnknownCalls=false):{score:number;identity:number;columns:TraceAlignmentColumn[]} {
   if(reference.length*query.length>24000000)throw new Error('Alignment region is too large.');
   const m=query.length,n=reference.length,trace=new Uint8Array((n+1)*(m+1));
   let prev=new Int32Array(m+1),curr=new Int32Array(m+1),best=0,bi=0,bj=0;
@@ -14,7 +14,8 @@ export function alignTraceSequence(reference:string,query:string):{score:number;
     curr[0]=0;
     for(let j=1;j<=m;j++) {
       const equal=reference[i-1]===query[j-1]&&/[ACGT]/.test(query[j-1]);
-      const diag=prev[j-1]+(equal?3:-4),up=prev[j]-5,left=curr[j-1]-5;
+      const substitution=equal?3:maskUnknownCalls&&query[j-1]==='N'?0:-4;
+      const diag=prev[j-1]+substitution,up=prev[j]-5,left=curr[j-1]-5;
       const value=Math.max(0,diag,up,left);curr[j]=value;
       trace[i*(m+1)+j]=value===0?0:value===diag?1:value===up?2:3;
       if(value>best){best=value;bi=i;bj=j;}

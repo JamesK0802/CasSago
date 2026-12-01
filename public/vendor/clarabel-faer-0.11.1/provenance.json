@@ -12,8 +12,9 @@
     "WASM32 faer-traits integer index compatibility patch."
   ],
   "files": {
-    "clarabel.mjs": "fef0586cf0ed70c767adfcf695e9f9865479ff1b3f46adf5e16945d6f41f175b",
+    "clarabel.mjs": "a8c30b2668bdfd8d95ef14edcc78626d7e0f6cdcb45aadddc139fbde89f6be1f",
     "clarabel_wasm_bg.wasm": "12e9d2d60198ae3c27296ed250a2f755337639ee028f0f0c323bd5ba337ec67e",
     "LICENSE.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
-  }
+  },
+  "runtimeGlueChange": "Allow the analysis worker to release the linear memory after a request and lazily instantiate the same compiled module on the next solve."
 }

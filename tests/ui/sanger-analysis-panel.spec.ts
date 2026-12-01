@@ -3,14 +3,15 @@ import{it,expect,vi,afterEach}from'vitest';
 import{readFileSync}from'node:fs';
 import{SangerAnalysisPanelComponent}from'../../src/app/pages/sanger-analysis-panel/sanger-analysis-panel.component';
 import{SangerDesignPageComponent}from'../../src/app/pages/sanger-design-page/sanger-design-page.component';
-import{analyzeAutomaticSanger}from'../../src/app/workers/core/sanger-automatic';
+import type {SangerAnalysisResult} from '../../src/app/models/sanger-analysis';
+import {plotTrace} from '../../src/app/workers/core/sanger-analysis';
 const create=()=>new SangerAnalysisPanelComponent({markForCheck:vi.fn()}as any);
 afterEach(()=>vi.unstubAllGlobals());
 function workers(){const created:any[]=[];vi.stubGlobal('Worker',class{postMessage=vi.fn();terminate=vi.fn();onmessage:any;onerror:any;constructor(){created.push(this);}});return created;}
 it('adds and removes references without a single/mixed setting or losing chromatograms',()=>{const p=create();p.loadDemo();const control=p.control,sample=p.sample;p.addReference();expect(p.mixed).toBe(true);expect(p.references).toHaveLength(2);expect(p.control).toBe(control);expect(p.sample).toBe(sample);p.removeReference(1);expect(p.mixed).toBe(false);expect(p.references).toHaveLength(1);});
 it('loads one or multiple FASTA records into the same reference list',async()=>{const p=create();p.loadDemo();const sample=p.sample;const el={files:[{size:100,text:async()=>'>A\nACGT\n>B\nGGCC'}],value:'file'};await p.uploadReference({target:el}as any);expect(p.references.map(r=>r.name)).toEqual(['A','B']);expect(p.sample).toBe(sample);expect(el.value).toBe('');});
 it('requires edited and WT chromatograms even when reference DNA is supplied',()=>{const w=workers(),p=create();p.loadDemo();p.control=null;p.run();expect(w).toHaveLength(0);expect(p.error).toMatch(/WT control/);});
-it('copies a single WT control reference without requiring a separate FASTA',()=>{const p=create();p.loadDemo();const seq=p.control!.sequence;p.useControlReference();expect(p.references[0].sequence).toBe(seq.replace(/[^ACGTN]/g,'N'));expect(p.references[0].mode).toBe('cuts');expect(p.references[0].targets).toBe('');expect(p.notice).toMatch(/WT-control/);});
+it('copies a single WT control reference without requiring a separate FASTA',()=>{const p=create();p.loadDemo();const seq=p.control!.sequence;p.useControlReference();expect(p.references[0].sequence).toBe(seq.replace(/[^ACGTN]/g,'N'));expect(p.references[0].mode).toBe('guides');expect(p.references[0].targets).toBe('');expect(p.notice).toMatch(/WT-control.*gRNA/);});
 it('requires distinct homeolog references and the common sequencing primer',()=>{const w=workers(),p=create();p.loadDemo(true);p.primer='';p.run();expect(w).toHaveLength(0);expect(p.error).toMatch(/sequencing primer/);});
 it.each([false,true])('posts the same automatic contract for one and multiple references: %s',mixed=>{const w=workers(),p=create();p.loadDemo(mixed);p.maxDeletion=200;p.maxInsertion=6;p.run();const payload=w[0].postMessage.mock.calls[0][0];expect(payload.action).toBe('automatic');expect(payload.references).toHaveLength(mixed?2:1);expect(payload.maxDeletion).toBe(200);expect(payload.maxInsertion).toBe(6);expect(payload.settings).toBeUndefined();expect(payload.readStart).toBeUndefined();expect(payload.jointEngine).toBeUndefined();p.cancel();expect(w[0].terminate).toHaveBeenCalledOnce();});
 it('rejects more than two targets',()=>{const w=workers(),p=create();p.loadDemo(true);p.references[0].targets+=', 400, 450';p.run();expect(p.error).toMatch(/one or two/);expect(w).toHaveLength(0);});
@@ -18,7 +19,41 @@ it('ignores messages from a cancelled analysis and terminates workers on destruc
 it('uploads a chromatogram and automatically offers its WT reference when none exists',async()=>{const p=create(),b=readFileSync(new URL('../fixtures/sanger/3100.ab1',import.meta.url));await p.loadFiles([{name:'control.ab1',size:b.length,arrayBuffer:async()=>b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)}]as File[],'control');expect(p.control?.sequence.length).toBe(795);expect(p.references[0].sequence.length).toBe(795);});
 it('keeps existing inputs if a malformed FASTA or template is supplied',async()=>{const p=create();p.loadDemo();const refs=p.references;expect(()=>p.applyTemplate({format:'wrong'})).toThrow();expect(p.references).toBe(refs);const el={files:[{size:10,text:async()=>'>A\nXYZ'}],value:'file'};await p.uploadReference({target:el}as any);expect(p.error).not.toBe('');expect(p.references).toBe(refs);});
 it('imports supported design templates while ignoring old engine and read-range choices',()=>{const p=create(),sequence='CCGGCGGGTACGACCATAAC'+'ACGT'.repeat(120);p.applyTemplate({format:'casmango-sanger-analysis-v1',primer:'CCGGCGGGTACGACCATAAC',amplicons:[{name:'Product',sequence,cuts:[200]}],settings:{window:90,maxIndel:5,readStart:35,readEnd:500}});expect(p.references[0].targets).toBe('200');expect(p.maxDeletion).toBe(5);expect(p.maxInsertion).toBe(5);expect(p.sample).toBeNull();expect(p.control).toBeNull();});
-it('changing the display window leaves fitted fractions unchanged and exports all components',()=>{const p=create();p.loadDemo();const refs=p.references.map(r=>({name:r.name,sequence:r.sequence,cut:Number(r.targets)}));p.result=analyzeAutomaticSanger({references:refs,sample:p.sample!,control:p.control!,maxDeletion:10,maxInsertion:10});const before=JSON.stringify(p.result.mixture),n=p.result.mixture!.components.length,wide=p.displayedPlots[0].width;p.window=60;expect(p.displayedPlots[0].width).toBeLessThan(wide);expect(JSON.stringify(p.result.mixture)).toBe(before);const download=vi.spyOn(p as any,'download').mockImplementation(()=>{});p.exportCsv();expect(String(download.mock.calls[0][1]).split('\r\n')).toHaveLength(n+1);});
+it('changing the display window leaves fitted fractions unchanged and exports all components', () => {
+  const [controlFraction, editedFraction] = [.6, .4];
+  const workerList = workers();
+  const panel = create();
+  panel.loadDemo();
+  panel.run();
+  const worker = workerList[0];
+  expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({primer: panel.primer}));
+
+  const cut = Number(panel.references[0].targets);
+  const readCut = cut - panel.references[0].sequence.indexOf(panel.control!.sequence);
+  const result: SangerAnalysisResult = {
+    method: 'mixture', direction: 'forward', referenceName: panel.references[0].name,
+    sampleName: panel.sample!.name, controlName: panel.control!.name,
+    cutPosition: cut, alignmentIdentity: 1, alignment: [], variants: [], warnings: [],
+    plots: [panel.control!, panel.sample!].map(trace => plotTrace(trace, readCut, 45, 45)),
+    mixture: {
+      components: [{size: 0, fraction: controlFraction}, {size: -1, fraction: editedFraction}],
+      wt: controlFraction, indel: editedFraction, inFrame: 0, outOfFrame: editedFraction,
+      r2: .99, rmse: .01, upstreamError: 0, bases: 120, fitStart: 0, fitEnd: 120,
+      converged: true, passesChecks: true,
+    },
+  };
+  worker.onmessage({data: {type: 'result', result}});
+
+  const before = JSON.stringify(panel.result!.mixture);
+  const wide = panel.displayedPlots[0].width;
+  panel.window = 60;
+  expect(panel.displayedPlots[0].width).toBeLessThan(wide);
+  expect(JSON.stringify(panel.result!.mixture)).toBe(before);
+
+  const download = vi.spyOn(panel as any, 'download').mockImplementation(() => {});
+  panel.exportCsv();
+  expect(String(download.mock.calls[0][1]).split('\r\n')).toHaveLength(result.mixture!.components.length + 1);
+});
 it('preserves primer-design state while switching the Sanger tab',()=>{const p=new SangerDesignPageComponent({markForCheck:vi.fn()}as any);p.loadExample();const rows=p.rows;p.activeSection='analysis';p.activeSection='design';expect(p.rows).toBe(rows);});
 it('loads the synthetic homeolog demo atomically and preserves inputs on fetch failure',async()=>{const p=create();p.loadDemo();const old=p.sample;vi.stubGlobal('fetch',vi.fn(async()=>({ok:false})));await p.loadWheatDemo();expect(p.sample).toBe(old);expect(p.error).toMatch(/could not be loaded/);});
 

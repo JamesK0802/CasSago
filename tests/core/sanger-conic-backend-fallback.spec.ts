@@ -12,4 +12,19 @@ it('keeps representative quadratic objectives on the established backend',async(
 
 it('keeps default inference objectives on the established backend',async()=>{await ready();let fast=0;const s=new VerifiedConicSolver(program(),{solve:()=>{fast++;throw Error('wrong inference kernel');},fallback:conic});try{expect(s.solve().value).toBeCloseTo(-1,6);expect(fast).toBe(0);}finally{s.dispose();}});
 
-it('resumes timed-out primary queries on the established backend without accepting an unfinished result',async()=>{await ready();let fast=0,slow=0;const s=new VerifiedConicSolver(program(),{solve:()=>{fast++;throw new OptimizationPending();},fallback:{solve:(...a)=>{slow++;return conic.solve(...a);}}});try{expect(s.solve([[0,-1]]).value).toBeCloseTo(-1,6);expect(s.solve([[0,-1]]).value).toBeCloseTo(-1,6);expect(fast).toBe(1);expect(slow).toBe(2);}finally{s.dispose();}});
+it('resumes timed-out primary queries on the established backend without accepting an unfinished result',async()=>{await ready();let fast=0,slow=0,released=0;const s=new VerifiedConicSolver(program(),{solve:()=>{fast++;throw new OptimizationPending();},releaseMemory:()=>{released++;},fallback:{solve:(...a)=>{slow++;return conic.solve(...a);}}});try{expect(s.solve([[0,-1]]).value).toBeCloseTo(-1,6);expect(s.solve([[0,-1]]).value).toBeCloseTo(-1,6);expect(fast).toBe(1);expect(slow).toBe(2);expect(released).toBe(1);}finally{s.dispose();}});
+
+it('allows the dormant backend to release memory before the primary solve',async()=>{
+ await ready();
+ const order:string[]=[];
+ const solver=new VerifiedConicSolver(program(),{
+  solve:(...args)=>{order.push('primary');return conic.solve(...args);},
+  fallback:{solve:()=>{throw Error('unexpected fallback');},releaseMemory:()=>{order.push('release');}},
+ });
+ try{
+  expect(solver.solve([[0,-1]]).value).toBeCloseTo(-1,6);
+  expect(order).toEqual(['release','primary']);
+  expect(solver.stats.maximumGap).toBeLessThanOrEqual(1e-7);
+  expect(solver.stats.maximumViolation).toBeLessThanOrEqual(1e-7);
+ }finally{solver.dispose();}
+});

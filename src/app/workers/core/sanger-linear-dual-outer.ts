@@ -32,6 +32,7 @@ export function linearDualOuterLower(p:MarginalProgram,cost:ArrayLike<number>,du
  */
 export function cachedLinearDualOuter(p:MarginalProgram,optimizer:SangerLinearOptimizer,seconds=1){
  let native:any,previous:Float64Array|undefined,domain=p.rows.map(r=>({...r})),upper=p.upper.slice();
+ const box={...p,rows:[]};
  const cache=new Map<string,number>(),stats={hits:0,solves:0,partial:0,failures:0,seconds:0,lastFailure:undefined as string|undefined};
  const unchanged=()=>upper.length===p.upper.length&&upper.every((u,i)=>u===p.upper[i])&&domain.length===p.rows.length&&domain.every((r,k)=>r.terms===p.rows[k].terms&&r.lower===p.rows[k].lower&&r.upper===p.rows[k].upper);
  const release=()=>{const old=native;native=undefined;previous=undefined;try{old?.dispose();}catch(error){stats.lastFailure=String(error);}};
@@ -56,7 +57,9 @@ export function cachedLinearDualOuter(p:MarginalProgram,optimizer:SangerLinearOp
   // Solving a large feasibility LP cannot strengthen this certificate.
   if(cost.every(c=>c===0))return outward(0);
   // The zero-multiplier certificate is always available for finite boxes.
-  let lower=linearDualOuterLower(p,cost,new Float64Array(p.rows.length));if(lower===undefined)throw Error('Invalid finite-box outer program.');
+  box.upper=p.upper;
+  let lower=linearDualOuterLower(box,cost,[]);if(lower===undefined)throw Error('Invalid finite-box outer program.');
+  if(seconds===0)return outward(lower);
   const start=performance.now();stats.solves++;
   try{
    if(!native){native=optimizer.createModel!();native.options.set({output_flag:false,solver:'simplex',time_limit:seconds,primal_feasibility_tolerance:1e-9,dual_feasibility_tolerance:1e-9});native.passModel(nativeMarginalProgram({...p,cost:Array.from(cost)}));}

@@ -1,5 +1,6 @@
+import type {ConicBatch} from './sanger-conic-batch';
 import {marginalViolation,LP_INFINITY,OptimizationPending,type MarginalProgram,type LinearTerm} from './sanger-marginal-lp';
-export interface SangerConicRuntime {solve:(pointers:Uint32Array,indices:Uint32Array,values:Float64Array,cost:Float64Array,aPointers:Uint32Array,aIndices:Uint32Array,aValues:Float64Array,b:Float64Array,n:number,m:number,cones:string,settings:string)=>any;fallback?:SangerConicRuntime}
+export interface SangerConicRuntime {solve:(pointers:Uint32Array,indices:Uint32Array,values:Float64Array,cost:Float64Array,aPointers:Uint32Array,aIndices:Uint32Array,aValues:Float64Array,b:Float64Array,n:number,m:number,cones:string,settings:string)=>any;fallback?:SangerConicRuntime;releaseMemory?:()=>void;linearBatch?:ConicBatch}
 /** The same feasible set, represented directly by nonnegative and Euclidean
  * cones. Independently validate the original primal and a repaired conic dual
  * certificate, including all original variable boxes. Solver status alone is
@@ -14,11 +15,12 @@ export class VerifiedConicSolver {
  objectiveLowerBound(){return this.certifiedLower;}
  setTimeLimit(seconds:number){this.timeLimit=seconds;}
  private compiled?:ReturnType<VerifiedConicSolver['compile']>;
+ private prefetched=new Map<string,{settings:string;answer:unknown}>();
  private dual:number[]=[];
  private planes:{terms:LinearTerm[];upper:number}[]=[];
  readonly stats={queries:0,seconds:0,iterations:0,maximumViolation:0,maximumGap:0,certificationRetries:0,maximumRejectedGap:0,scalingRetries:0,statusIndependentCertificates:0,boxCertificates:0,backendFallbacks:0};
  constructor(private p:MarginalProgram,private runtime:SangerConicRuntime){}
- invalidate(){this.compiled=undefined;this.primaryTimedOut=false;}
+ invalidate(){this.compiled=undefined;this.primaryTimedOut=false;this.prefetched.clear();}
  private compile(){
   const p=this.p,columns=Int32Array.from(p.upper.flatMap((u,i)=>u===0?[]:[i])),index=new Int32Array(p.upper.length).fill(-1);columns.forEach((i,j)=>index[i]=j);const n=columns.length,upper=Float64Array.from(columns,i=>p.upper[i]),equalities:number[]=[],linear:number[]=[],sizes=(p.quadratics||[]).map(q=>q.terms.length+1),counts=new Uint32Array(n);let finiteUpper=0;
   // Keep row indices and signs, rather than duplicating millions of sparse
@@ -36,6 +38,38 @@ export class VerifiedConicSolver {
   const hessian=new Map<number,Map<number,number>>();for(const form of p.quadraticCost||[]){const merged=new Map<number,number>();for(const[i,w]of form)if(index[i]>=0)merged.set(index[i],(merged.get(index[i])||0)+w);const terms=[...merged].filter(([,w])=>w!==0).sort((a,b)=>a[0]-b[0]);for(let a=0;a<terms.length;a++)for(let b=a;b<terms.length;b++){const[i,v]=terms[a],[j,w]=terms[b],col=hessian.get(j)||new Map<number,number>();col.set(i,(col.get(i)||0)+2*v*w);hessian.set(j,col);}}const pStarts=new Uint32Array(n+1);for(let i=0;i<n;i++)pStarts[i+1]=pStarts[i]+[...(hessian.get(i)?.values()||[])].filter(w=>w!==0).length;const pIndices=new Uint32Array(pStarts[n]),pValues=new Float64Array(pStarts[n]);for(let j=0;j<n;j++){let k=pStarts[j];for(const[i,w]of [...(hessian.get(j)||[])].sort((a,b)=>a[0]-b[0]))if(w!==0){pIndices[k]=i;pValues[k++]=w;}}
   return{pStarts,pIndices,pValues,n,columns,index,upper,rowCount,originalRows,shadowSigns,lowerBoxes,upperBoxes,starts,indices,values,b,zero,nonneg,sizes,cones:JSON.stringify({zero,nonneg,soc:sizes,exp:0,power:[]})};
  }
+ private settings(seconds:number,tolerance:number){
+  return JSON.stringify({verbose:false,max_iter:this.iterationLimit,time_limit:seconds,tol_gap_abs:tolerance,tol_gap_rel:tolerance});
+ }
+ private cost(terms:LinearTerm[],maximize:boolean,m:NonNullable<VerifiedConicSolver['compiled']>){
+  const cost=new Float64Array(m.n);
+  for(const[i,w]of terms)if(m.index[i]>=0)cost[m.index[i]]+=(maximize?-1:1)*w;
+  return cost;
+ }
+ prefetchBounds(forms:LinearTerm[][]){
+  return this.prefetchLinear(forms.flatMap(terms=>[{terms,maximize:false},{terms,maximize:true}]));
+ }
+ async prefetchLinear(queries:{terms:LinearTerm[];maximize:boolean}[],compile=false){
+  this.prefetched.clear();
+  const batch=this.runtime.linearBatch;
+  if(!batch||!this.runtime.fallback||this.primaryTimedOut||queries.length<2||this.p.quadraticCost?.length||!(this.timeLimit>0))return;
+  const m=this.compiled??(compile&&this.p.upper.length>=100_000?(this.compiled=this.compile()):undefined);
+  if(!m||m.n<100_000)return;
+  const settings=this.settings(this.timeLimit,1e-8);
+  const objectives=new Map(queries.map(({terms,maximize})=>[JSON.stringify([maximize,terms]),{terms,maximize}]));
+  if(objectives.size<2)return;
+  const requests=[...objectives].map(([key,{terms,maximize}])=>({key,cost:this.cost(terms,maximize,m)}));
+  this.runtime.releaseMemory?.();
+  try{
+   const answers=await batch({
+    pStarts:m.pStarts,pIndices:m.pIndices,pValues:m.pValues,starts:m.starts,
+    indices:m.indices,values:m.values,b:m.b,n:m.n,rowCount:m.rowCount,cones:m.cones,
+   },requests.map(request=>request.cost),settings);
+   if(this.compiled!==m)return;
+   requests.forEach(({key},i)=>{if(answers[i])this.prefetched.set(key,{settings,answer:answers[i]});});
+  }catch{/* A batch failure preserves the original serial solve. */}
+ }
+
  solve(terms?:LinearTerm[],maximize=false):{x:number[];value:number}{
   this.certifiedLower=undefined;if(maximize&&this.p.quadraticCost?.length)throw Error('Convex quadratic objectives require minimization.');
   if(this.runtime.fallback){
@@ -43,8 +77,24 @@ export class VerifiedConicSolver {
    // Keep inference fits on the established kernel. Explicit linear queries
    // can use the cheaper kernel only after the SAME original proof.
    if(terms!==undefined&&!this.p.quadraticCost?.length&&!this.primaryTimedOut){
+    // Keep the established objective path. A dormant backend can release
+    // its large linear-memory arena before the other kernel allocates one.
+    fallback.releaseMemory?.();
     const precision=this.tolerance;this.tolerance=1e-8;
-    try{return this.attempt(terms,maximize,1);}catch(error){this.stats.backendFallbacks++;if(error instanceof OptimizationPending)this.primaryTimedOut=true;}finally{this.tolerance=precision;}
+    try{
+     const key=this.prefetched.size?JSON.stringify([maximize,terms]):undefined;
+     const cached=key===undefined?undefined:this.prefetched.get(key);
+     if(cached?.settings===this.settings(this.timeLimit,1e-8)){
+      try{return this.attempt(terms,maximize,1,cached.answer);}catch{/* Retry the stock primary with its original settings. */}
+     }
+     return this.attempt(terms,maximize,1);
+    }catch(error){
+     this.stats.backendFallbacks++;
+     if(error instanceof OptimizationPending){
+      this.primaryTimedOut=true;
+      primary.releaseMemory?.();
+     }
+    }finally{this.tolerance=precision;}
    }
    this.runtime=fallback;try{return this.solve(terms,maximize);}finally{this.runtime=primary;}
   }
@@ -59,10 +109,10 @@ export class VerifiedConicSolver {
   }
  }
 
- private attempt(terms?:LinearTerm[],maximize=false,equivalentScale?:number){
+ private attempt(terms?:LinearTerm[],maximize=false,equivalentScale?:number,prefetched?:unknown){
   this.retryableCertificate=false;
   if(this.timeLimit===0)throw new OptimizationPending();
-  const start=performance.now(),m=this.compiled??=this.compile(),cost=new Float64Array(m.n);if(terms){for(const[i,w]of terms)if(m.index[i]>=0)cost[m.index[i]]+=(maximize?-1:1)*w;}else m.columns.forEach((i,j)=>cost[j]=this.p.cost[i]);if(!m.n){const x=this.p.upper.map(()=>0),violation=marginalViolation(this.p,x);if(violation>1e-7)throw Error('Zero-box model violates original constraints.');this.certifiedLower=0;this.dual=this.p.rows.map(()=>0);this.planes=[];return{x,value:0};}
+  const start=performance.now(),m=this.compiled??=this.compile(),cost=terms?this.cost(terms,maximize,m):Float64Array.from(m.columns,i=>this.p.cost[i]);if(!m.n){const x=this.p.upper.map(()=>0),violation=marginalViolation(this.p,x);if(violation>1e-7)throw Error('Zero-box model violates original constraints.');this.certifiedLower=0;this.dual=this.p.rows.map(()=>0);this.planes=[];return{x,value:0};}
   let result:any,lastTimeLimit=this.timeLimit;
   // Positive objective scaling leaves the entire feasible set and optimizer
   // unchanged. A numerical failure may be sensitive to that scale. Convert
@@ -72,7 +122,7 @@ export class VerifiedConicSolver {
    if(result&&scale!==1&&!(result.status==='unknown'&&!(result.z?.length)))break;
    const remaining=scale===1?this.timeLimit:this.timeLimit>0?this.timeLimit-(performance.now()-start)/1000:this.timeLimit;if(this.timeLimit>0&&remaining<=0)throw new OptimizationPending();
    lastTimeLimit=remaining;if(scale!==1)this.stats.scalingRetries++;
-   const answer=this.runtime.solve(m.pStarts,m.pIndices,scale===1?m.pValues:Float64Array.from(m.pValues,v=>v*scale),scale===1?cost:Float64Array.from(cost,v=>v*scale),m.starts,m.indices,m.values,m.b,m.n,m.rowCount,m.cones,JSON.stringify({verbose:false,max_iter:this.iterationLimit,time_limit:remaining,tol_gap_abs:this.tolerance,tol_gap_rel:this.tolerance}));
+   const answer:any=prefetched??this.runtime.solve(m.pStarts,m.pIndices,scale===1?m.pValues:Float64Array.from(m.pValues,v=>v*scale),scale===1?cost:Float64Array.from(cost,v=>v*scale),m.starts,m.indices,m.values,m.b,m.n,m.rowCount,m.cones,this.settings(remaining,this.tolerance));
    result=scale===1||!answer.z?answer:{...answer,z:Array.from(answer.z as ArrayLike<number>,v=>v/scale)};
   }
   if(result.status==='max_iterations'&&((result.x?.length||0)!==m.n||(result.z?.length||0)!==m.rowCount)&&(result.iterations>=this.iterationLimit||lastTimeLimit>0&&Number.isFinite(lastTimeLimit)&&result.solve_time>=lastTimeLimit*.8)){if(result.iterations>=this.iterationLimit)this.iterationLimit*=2;throw new OptimizationPending();}
@@ -106,5 +156,5 @@ export class VerifiedConicSolver {
  }
  rowDuals(){return this.dual.slice();}
  supportPlanes(){return this.planes.map(p=>({terms:p.terms.map(t=>[...t]as LinearTerm),upper:p.upper}));}
- dispose(){this.compiled=undefined;this.dual=[];this.planes=[];this.certifiedLower=undefined;}
+ dispose(){this.invalidate();this.dual=[];this.planes=[];this.certifiedLower=undefined;}
 }

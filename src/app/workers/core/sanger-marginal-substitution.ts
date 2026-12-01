@@ -7,7 +7,7 @@ import {MarginalLinearSolver,LP_INFINITY,validMarginalSolution,type LinearTerm,t
 /** Joint observable-edit bounds retain all original measured constraints and
  * the learned departure budget. The auxiliary union mass lies between the
  * largest position departure and their sum, capped by the family mass. */
-export function boundMarginalSubstitutions(target:MarginalTargetState,refs:Prepared[],shares:number[],optimizer:SangerLinearOptimizer,progress:(stage:string)=>void=()=>{}):SangerSubstitutionSummary[]{
+export function* boundMarginalSubstitutions(target:MarginalTargetState,refs:Prepared[],shares:number[],optimizer:SangerLinearOptimizer,progress:(stage:string)=>void,batch:boolean):Generator<Promise<void>,SangerSubstitutionSummary[]>{
  const p:MarginalProgram={...target.program,upper:target.program.upper.slice(),cost:target.program.cost.slice(),rows:target.program.rows.slice()},termsByReference=refs.map(()=>[]as LinearTerm[]),lowerRows=new Set<number>(),upperRows=new Set<number>(),unions:{column:number;mass:LinearTerm[];departures:LinearTerm[][]}[]=[];
  // The original m <= family-mass row supplies the physical bound. A loose
  // finite reference-share box avoids numerically duplicating a derived
@@ -32,7 +32,27 @@ export function boundMarginalSubstitutions(target:MarginalTargetState,refs:Prepa
  // every auxiliary mass and verify the COMPLETE original program afterwards.
  // This objective-aware elimination changes neither endpoint nor hypotheses.
  for(const maximum of [false,true]){const redundant=maximum?lowerRows:upperRows;let solver:MarginalLinearSolver|undefined;
-  try{for(let h=0;h<refs.length;h++){progress('target '+((target.groups.find(g=>g.reference===h)?.target??0)+1)+' · '+refs[h].name+' · '+(maximum?'maximum':'minimum'));const witnessed=witnessedEndpoint(h,maximum);if(witnessed!==undefined){(maximum?hi:lo)[h]=witnessed;continue;}try{if(!solver){solver=new MarginalLinearSolver({...p,localBlocks:undefined,rows:p.rows.filter((_,k)=>!redundant.has(k))},optimizer);solver.setTimeSlice(600);}const answer=solver.solveToCompletion(termsByReference[h],maximum),x=lift(answer.x,maximum),value=evaluate(termsByReference[h],x);if(!validMarginalSolution(p,x)||Math.abs(value-answer.value)>1e-7)throw Error('Substitution endpoint did not lift into the original union model.');(maximum?hi:lo)[h]=value;}catch{pending.push({reference:h,maximum});}}}finally{solver?.dispose();}
+  try{
+   const unresolved:number[]=[];
+   for(let h=0;h<refs.length;h++){
+    const endpoint=witnessedEndpoint(h,maximum);
+    if(endpoint===undefined)unresolved.push(h);
+    else (maximum?hi:lo)[h]=endpoint;
+   }
+   if(!unresolved.length)continue;
+   solver=new MarginalLinearSolver({...p,localBlocks:undefined,rows:p.rows.filter((_,k)=>!redundant.has(k))},optimizer);
+   solver.setTimeSlice(600);
+   const work=batch?solver.prefetchLinear(unresolved.map(h=>({terms:termsByReference[h],maximize:maximum}))):undefined;
+   if(work)yield work;
+   for(const h of unresolved){
+    progress('target '+((target.groups.find(g=>g.reference===h)?.target??0)+1)+' · '+refs[h].name+' · '+(maximum?'maximum':'minimum'));
+    try{
+     const answer=solver.solveToCompletion(termsByReference[h],maximum),x=lift(answer.x,maximum),value=evaluate(termsByReference[h],x);
+     if(!validMarginalSolution(p,x)||Math.abs(value-answer.value)>1e-7)throw Error('Substitution endpoint did not lift into the original union model.');
+     (maximum?hi:lo)[h]=value;
+    }catch{pending.push({reference:h,maximum});}
+   }
+  }finally{solver?.dispose();}
  }
  if(pending.length){const original=new MarginalLinearSolver({...p,localBlocks:undefined},optimizer);original.setTimeSlice(600);try{for(const q of pending){progress('target '+((target.groups.find(g=>g.reference===q.reference)?.target??0)+1)+' · '+refs[q.reference].name+' · retry original union '+(q.maximum?'maximum':'minimum'));(q.maximum?hi:lo)[q.reference]=original.solveToCompletion(termsByReference[q.reference],q.maximum).value;}}finally{original.dispose();}}
  return refs.map((ref,h)=>{const share=shares[h],t=target.groups.find(g=>g.reference===h)?.target??0;return{reference:ref.name,target:ref.reverse?ref.cuts.length-t:t+1,scope:'all-length-groups',method:'joint-observable-departure-envelope',fractionRange:[Math.max(0,(lo[h]-1e-7)/share),Math.min(1,(hi[h]+1e-7)/share)],zeroFeasible:lo[h]<=1e-7};});

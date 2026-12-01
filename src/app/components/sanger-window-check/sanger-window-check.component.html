@@ -89,7 +89,7 @@
               <div class="windows-list-section">
                 <h4>Extracted Target Windows (Size: {{ windowCheckSize }} bp)</h4>
                 <div class="windows-grid">
-                  <div *ngFor="let item of extractedWindows" class="window-card">
+                  <div *ngFor="let item of extractedWindows; let i = index" class="window-card">
                     <div class="window-card-header">
                       <span class="window-target-name">{{ item.geneName }} - {{ item.targetId }}</span>
                       <span class="window-length-badge">{{ item.sequence.length }} bp</span>
@@ -115,6 +115,18 @@
 
                     <div class="window-seq monospaced">
                       {{ item.sequence }}
+                    </div>
+                    <div class="window-meta" *ngFor="let trace of traceWindowResults[i]">
+                      {{ trace.label }} Sanger (Q{{ traceMinimumPhred }}):
+                      <ng-container *ngIf="trace.metrics?.identity != null; else noTraceSimilarity">
+                        {{ trace.metrics?.identity | number:'1.1-1' }}% identity ·
+                        {{ trace.metrics?.coveredReferenceBases }}/{{ trace.metrics?.referenceBases }} bp covered
+                      </ng-container>
+                      <ng-template #noTraceSimilarity>
+                        {{ trace.status === 'missing-scores' ? 'Phred scores unavailable' :
+                           trace.status === 'no-high-quality-calls' ? 'No Q20 base calls' :
+                           trace.status === 'alignment-unavailable' ? 'Alignment unavailable' : 'No aligned Q20 bases in window' }}
+                      </ng-template>
                     </div>
                   </div>
                 </div>

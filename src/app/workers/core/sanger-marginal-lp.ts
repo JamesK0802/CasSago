@@ -28,6 +28,7 @@ export function quadraticTangentLowerBound(p:MarginalProgram,x:number[],shadow:n
  * Reduced costs certify the original optimum; an unsuccessful restricted
  * solve restores every column before making any infeasibility decision. */
 export class MarginalLinearSolver {
+ private static timedOutProbeRows=new WeakMap<MarginalProgram,number>();
  private linearLower?:number;
  private lowerObjectiveIsCurrent=false;
  private native:any;
@@ -113,10 +114,20 @@ export class MarginalLinearSolver {
    // Sequential numeric probe of the identical full program. No decomposition
    // has been allocated yet; unfinished/uncertified proposals are disposed.
    // The short limit selects a representation, never a scientific result.
-   if(!this.directProbeAttempted&&!this.fullCompetitor&&this.optimizer.conic){
+   // Clarabel builds its sparse factorization before it can stop at the
+   // short deadline. A full-size parent can spend the entire probe budget
+   // on allocation and repeat that work in the exact solve below.
+   const smallEnoughForProbe=this.program.upper.length+this.program.rows.length<=200_000;
+   const sameTimedOutGeometry=MarginalLinearSolver.timedOutProbeRows.get(this.program)===this.program.rows.length;
+   if(smallEnoughForProbe&&!sameTimedOutGeometry&&!this.directProbeAttempted&&!this.fullCompetitor&&this.optimizer.conic){
     this.directProbeAttempted=true;this.directProbe.attempts++;const started=performance.now();let probe:MarginalLinearSolver|undefined;
     try{probe=new MarginalLinearSolver({...this.program,localBlocks:undefined},this.optimizer,'conic');probe.conic!.setTimeLimit(2);const a=probe.conic!.solve(terms,maximize);probe.point=a.x;probe.lowerObjectiveIsCurrent=true;probe.setTimeSlice(this.initialSliceSeconds||600);this.fullCompetitor=probe;probe=undefined;this.factorizationFailed=true;this.factorizationFallbackReason='Identical full program certified during common sequential probe.';this.directProbe.certified++;this.point=a.x;this.winner='flat';return a;}
-    catch{/* Retain the complete exact decomposition and unrestricted fallback. */}
+    catch(error){
+     // Identical report solvers share the same immutable row graph. After a
+     // timed-out routing probe, start with the exact decomposition directly.
+     if(error instanceof OptimizationPending&&this.program.immutableRows)
+      MarginalLinearSolver.timedOutProbeRows.set(this.program,this.program.rows.length);
+    }
     finally{this.directProbe.seconds+=(performance.now()-started)/1000;probe?.dispose();}
    }
    // Complete the common exact decomposition before constructing a second
@@ -179,6 +190,7 @@ export class MarginalLinearSolver {
  }
  addRow(terms:LinearTerm[],lower:number,upper:number){
   this.linearLower=undefined;this.lowerObjectiveIsCurrent=false;
+  MarginalLinearSolver.timedOutProbeRows.delete(this.program);
   if(this.conic){this.program.rows.push({terms,lower,upper});this.conic.invalidate();this.point=undefined;this.equalities=undefined;return;}
   if(this.decomposed){if(this.fullCompetitor)this.fullCompetitor.addRow(terms,lower,upper);else this.program.rows.push({terms,lower,upper});this.factorized?.dispose();this.factorized=undefined;this.factorizationFailed=false;this.point=undefined;this.equalities=undefined;return;}
   const k=this.program.rows.length;this.program.rows.push({terms,lower,upper});
@@ -189,14 +201,24 @@ export class MarginalLinearSolver {
  /** Batch lazy hypothesis rows so the common decomposition is rebuilt once. */
  addRows(rows:MarginalProgram['rows']){
   if(!rows.length)return;this.lowerObjectiveIsCurrent=false;
+  MarginalLinearSolver.timedOutProbeRows.delete(this.program);
   if(this.decomposed){if(this.fullCompetitor)this.fullCompetitor.addRows(rows);else this.program.rows.push(...rows);this.factorized?.dispose();this.factorized=undefined;this.factorizationFailed=false;this.point=undefined;this.equalities=undefined;return;}
   const offset=this.program.rows.length;this.program.rows.push(...rows);this.equalities=undefined;this.point=undefined;
   if(this.conic){this.conic.invalidate();return;}
   if(this.factorized){this.factorized.dispose();this.factorized=undefined;this.factorized=this.makeFactorized();return;}
   const starts=[0],indices:number[]=[],values:number[]=[];rows.forEach((row,k)=>{for(const[i,w]of row.terms){indices.push(i);values.push(w);this.incidence.get(i)?.push([offset+k,w]);}starts.push(indices.length);});this.native.addRows({numRows:rows.length,lower:rows.map(r=>r.lower),upper:rows.map(r=>r.upper),matrix:{format:'csr',numRows:rows.length,numCols:this.program.upper.length,starts,indices,values}});
  }
+ get hasLargeFlatConicRoute(){return !!this.fullCompetitor?.conic&&this.program.upper.length>=100_000;}
+ prefetchLinear(queries:{terms:LinearTerm[];maximize:boolean}[]):Promise<void>|undefined{
+  if(!this.optimizer.conic?.linearBatch||this.program.upper.length<100_000)return;
+  return (this.fullCompetitor?.conic??this.conic)?.prefetchLinear(queries,true);
+ }
+ prefetchBounds(forms:LinearTerm[][]):Promise<void>|undefined{
+  if(!this.optimizer.conic?.linearBatch)return;
+  return this.fullCompetitor?.conic?.prefetchBounds(forms);
+ }
  bounds(terms:LinearTerm[]):[number,number]{if(!terms.length)return[0,0];const lo=this.solve(terms).value,hi=this.solve(terms,true).value;return[Math.max(0,lo-1e-7),Math.max(0,hi+1e-7)];}
- setRowBounds(indices:number[],lower:number[],upper:number[]){this.linearLower=undefined;this.lowerObjectiveIsCurrent=false;if(this.conic){indices.forEach((id,i)=>{this.program.rows[id].lower=lower[i];this.program.rows[id].upper=upper[i];});this.conic.invalidate();this.point=undefined;this.equalities=undefined;return;}if(this.decomposed){if(this.fullCompetitor)this.fullCompetitor.setRowBounds(indices,lower,upper);else indices.forEach((id,i)=>{this.program.rows[id].lower=lower[i];this.program.rows[id].upper=upper[i];});this.factorized?.dispose();this.factorized=undefined;this.factorizationFailed=false;this.point=undefined;this.equalities=undefined;return;}this.equalities=undefined;this.point=undefined;this.zeroFaceCertified=false;indices.forEach((id,i)=>{this.program.rows[id].lower=lower[i];this.program.rows[id].upper=upper[i];});if(this.factorized){this.factorized.dispose();this.factorized=undefined;this.factorized=new FactorizedMarginalSolver(this.program,p=>new MarginalLinearSolver({...p,localBlocks:undefined},this.optimizer));return;}this.native.changeRowsBounds({kind:'set',indices},lower,upper);}
+ setRowBounds(indices:number[],lower:number[],upper:number[]){MarginalLinearSolver.timedOutProbeRows.delete(this.program);this.linearLower=undefined;this.lowerObjectiveIsCurrent=false;if(this.conic){indices.forEach((id,i)=>{this.program.rows[id].lower=lower[i];this.program.rows[id].upper=upper[i];});this.conic.invalidate();this.point=undefined;this.equalities=undefined;return;}if(this.decomposed){if(this.fullCompetitor)this.fullCompetitor.setRowBounds(indices,lower,upper);else indices.forEach((id,i)=>{this.program.rows[id].lower=lower[i];this.program.rows[id].upper=upper[i];});this.factorized?.dispose();this.factorized=undefined;this.factorizationFailed=false;this.point=undefined;this.equalities=undefined;return;}this.equalities=undefined;this.point=undefined;this.zeroFaceCertified=false;indices.forEach((id,i)=>{this.program.rows[id].lower=lower[i];this.program.rows[id].upper=upper[i];});if(this.factorized){this.factorized.dispose();this.factorized=undefined;this.factorized=new FactorizedMarginalSolver(this.program,p=>new MarginalLinearSolver({...p,localBlocks:undefined},this.optimizer));return;}this.native.changeRowsBounds({kind:'set',indices},lower,upper);}
  useDualForBoundChanges(){if(this.fullCompetitor)this.fullCompetitor.useDualForBoundChanges();else if(this.native)this.native.options.set({simplex_strategy:1});}
  feasibleMaximum(terms:LinearTerm[]){
   if(!terms.length&&!this.program.quadraticCost?.length&&this.optimizer.conic&&this.program.quadratics?.length&&this.program.quadratics.every(q=>q.upper>0&&Number.isFinite(1/Math.sqrt(q.upper)))){

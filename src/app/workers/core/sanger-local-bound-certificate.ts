@@ -12,19 +12,48 @@ import {MarginalLinearSolver,LP_INFINITY,type MarginalProgram,type LinearTerm} f
  * allele, noise allowance or measurement is removed from a reported bound. */
 export function localBoundCertificates(p:MarginalProgram,anchor:number[],groups:MarginalInternalGroup[],optimizer:SangerLinearOptimizer){
  const allLocal=new Set(p.localBlocks?.flat()||[]);
- const adjacent=p.upper.map(()=>[]as number[]),values=p.rows.map((r,k)=>{for(const[i]of r.terms)adjacent[i].push(k);return r.terms.reduce((n,[i,w])=>n+w*anchor[i],0);}),equalities=p.rows.flatMap((r,k)=>r.lower===r.upper&&Math.abs(r.lower)<LP_INFINITY&&r.terms.length&&r.terms.every(([i])=>!allLocal.has(i))?[k]:[]).sort((a,b)=>p.rows[a].terms.length-p.rows[b].terms.length),cache=new Map<number,{solver:MarginalLinearSolver;columns:number[];indices:Map<number,number>;rows:number[];fixed:number[];globalRows:MarginalProgram['rows']}|null>(),stats={queries:0,certified:0,outer:0,maximumSlack:0,fallback:0,seconds:0};
+ const adjacent=p.upper.map(()=>[]as number[]);
+ p.rows.forEach((r,k)=>{for(const[i]of r.terms)adjacent[i].push(k);});
+ const equalities=p.rows.flatMap((r,k)=>r.lower===r.upper&&Math.abs(r.lower)<LP_INFINITY&&r.terms.length&&r.terms.every(([i])=>!allLocal.has(i))?[k]:[]).sort((a,b)=>p.rows[a].terms.length-p.rows[b].terms.length),cache=new Map<number,{solver:MarginalLinearSolver;columns:number[];indices:Map<number,number>;rows:number[];fixed:number[];globalRows:MarginalProgram['rows']}|null>(),stats={queries:0,certified:0,outer:0,maximumSlack:0,fallback:0,seconds:0};
  const geometryColumns=p.localBlocks?p.upper.flatMap((_,i)=>!allLocal.has(i)?[i]:[]):[];
  const geometryMap=new Map(geometryColumns.map((i,j)=>[i,j]));
- const geometryProgram:MarginalProgram|undefined=p.localBlocks?{
-  immutableRows:true,upper:geometryColumns.map(i=>p.upper[i]),cost:geometryColumns.map(()=>0),
-  rows:p.rows.filter(r=>r.terms.every(([i])=>geometryMap.has(i))).map(r=>({...r,terms:r.terms.map(([i,w])=>[geometryMap.get(i)!,w]as LinearTerm)})),
-  quadratics:p.quadratics?.map(q=>({...q,terms:q.terms.map(r=>r.map(([i,w])=>[geometryMap.get(i)!,w]as LinearTerm))}))
+ // Budget only the optional per-coordinate LP. Large dense support
+ // planes can exhaust the short LP proposal budget before producing a dual.
+ // The fallback still projects against finite boxes and runs the original
+ // lifted local and equality certificates on every queried coordinate.
+ const geometryCoefficientBudget=1_000_000;
+ const geometry:MarginalProgram|undefined=p.localBlocks?{
+  immutableRows:true,upper:geometryColumns.map(i=>p.upper[i]),cost:geometryColumns.map(()=>0),rows:[],
  }:undefined;
- // Necessary cone support planes give a safe LP outer relaxation. The
- // original nonlinear model remains intact for inference and joint retrieval.
- if(geometryProgram){const x=geometryProgram.upper.map(()=>0);for(const q of geometryProgram.quadratics||[]){const columns=new Set(q.terms.flatMap(row=>row.map(([i])=>i)));for(const i of columns){x[i]=1;const cut=quadraticCut(q,x);x[i]=0;if(cut.value>0)geometryProgram.rows.push({terms:cut.terms,lower:-LP_INFINITY,upper:cut.upper+1e-10*(1+Math.abs(cut.upper))});}}geometryProgram.quadratics=undefined;}
- const geometry=geometryProgram;
- const geometryBounds=geometry?cachedLinearDualOuter(geometry,optimizer):undefined;
+ let geometryCoefficients=0;
+ if(geometry){
+  for(const r of p.rows){
+   if(!r.terms.every(([i])=>geometryMap.has(i)))continue;
+   geometryCoefficients+=r.terms.length;
+   if(geometryCoefficients>geometryCoefficientBudget)break;
+   geometry.rows.push({...r,terms:r.terms.map(([i,w])=>[geometryMap.get(i)!,w])});
+  }
+  // Necessary cone support planes tighten the optional outer relaxation.
+  // Neither these planes nor its coefficient budget change the fit model.
+  const x=geometry.upper.map(()=>0);
+  for(const q of p.quadratics||[]){
+   if(geometryCoefficients>geometryCoefficientBudget)break;
+   const terms=q.terms.map(r=>r.map(([i,w])=>[geometryMap.get(i)!,w] as LinearTerm));
+   const columns=new Set(terms.flatMap(row=>row.map(([i])=>i)));
+   for(const i of columns){
+    x[i]=1;
+    const cut=quadraticCut({...q,terms},x);
+    x[i]=0;
+    if(cut.value<=0)continue;
+    geometryCoefficients+=cut.terms.length;
+    if(geometryCoefficients>geometryCoefficientBudget)break;
+    geometry.rows.push({terms:cut.terms,lower:-LP_INFINITY,upper:cut.upper+1e-10*(1+Math.abs(cut.upper))});
+   }
+  }
+  if(geometryCoefficients>geometryCoefficientBudget)geometry.rows=[];
+ }
+ const useGeometryLp=geometryCoefficients<=geometryCoefficientBudget;
+ const geometryBounds=geometry?cachedLinearDualOuter(geometry,optimizer,useGeometryLp?1:0):undefined;
  const hint={image:new Map<number,number>(),constant:0,magnitude:0};for(let k=0;k<(p.dualHint?.shadow.length||0);k++){let y=p.dualHint!.shadow[k];const r=p.rows[k];if(!Number.isFinite(y)||!r)continue;if(y>0&&r.lower<=-LP_INFINITY||y<0&&r.upper>=LP_INFINITY)y=0;if(!y)continue;const v=y*(y>0?r.lower:r.upper);hint.constant+=v;hint.magnitude+=Math.abs(v);for(const[i,w]of r.terms)hint.image.set(i,(hint.image.get(i)||0)+y*w);}
  for(const plane of p.dualHint?.planes||[]){hint.constant-=plane.upper;hint.magnitude+=Math.abs(plane.upper);for(const[i,w]of plane.terms)hint.image.set(i,(hint.image.get(i)||0)-w);}
  const shiftHint=prepareHintBox(hint.image,p.upper,geometryMap);
