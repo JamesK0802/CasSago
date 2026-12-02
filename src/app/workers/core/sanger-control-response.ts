@@ -101,20 +101,14 @@ export function fitControlResponse(sequences:string[],positions:number[],observe
   best=candidates.reduce((a,b)=>score(a)<score(b)?a:b,best);
  }
  const final=fit(best.capacity,best.penalty,best.priorTable,rows),sites:Record<number,Record<number,number[]>>={};
- // Reuse a measured WT context at this read cycle. For a mixed control the
- // minimum nonnegative correction respects the independently fitted WT shares.
+ // A pooled WT observation identifies a local correction only when all
+ // emitting references share one context. Distinct contexts keep their
+ // responses learned across cycles.
  for(const p of rows){
   const contexts=new Map<number,number>();ids.get(p)!.forEach((id,h)=>{if(id>=0)contexts.set(id,(contexts.get(id)||0)+final.shares[h]);});
-  const keys=[...contexts.keys()],weights=keys.map(k=>contexts.get(k)!),prior=keys.map(k=>responseAt(final,k,p)),target=Y.get(p)!.map(v=>v/final.envelope.get(p)!),local=prior.map(v=>[...v]);
-  for(let b=0;b<4;b++){
-   let active=keys.map((_,i)=>i);
-   while(active.length){
-    const mass=active.reduce((s,i)=>s+weights[i]**2,0),prediction=active.reduce((s,i)=>s+weights[i]*prior[i][b],0),delta=(target[b]-prediction)/Math.max(1e-12,mass),negative=active.filter(i=>prior[i][b]+delta*weights[i]<0);
-    if(!negative.length){for(const i of active)local[i][b]=prior[i][b]+delta*weights[i];break;}
-    for(const i of negative)local[i][b]=0;active=active.filter(i=>!negative.includes(i));
-   }
-  }
-  sites[p]=Object.fromEntries(keys.map((k,i)=>[k,local[i]]));
+  if(contexts.size!==1)continue;
+  const [[id,share]]=contexts;
+  if(share>0)sites[p]={[id]:Y.get(p)!.map(value=>value/(final.envelope.get(p)!*share))};
  }
  // Ambiguous WT bases still have measured fluorescence; keep it on its own
  // unchanged WT cycle rather than replacing it with a fabricated base call.
