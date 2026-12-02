@@ -1,6 +1,7 @@
 import type {SangerAnalysisResult,SangerMarginalGroup} from '../../models/sanger-analysis';
-import {localBoundCertificates} from './sanger-local-bound-certificate';
-import {marginalInputEvent,type MarginalInternalGroup,type MarginalSession,type MarginalTargetState} from './sanger-marginal-engine';
+import type {localBoundCertificates} from './sanger-local-bound-certificate';
+import {marginalInputEvent,type MarginalInternalGroup,type MarginalSession,type MarginalReportTarget} from './sanger-marginal-engine';
+import type {Prepared} from './sanger-path-common';
 import {fittedMarginalRepresentative} from './sanger-marginal-representative';
 import {marginalEndpointWitnesses} from './sanger-marginal-witness';
 import type {LinearTerm,MarginalLinearSolver} from './sanger-marginal-lp';
@@ -20,31 +21,28 @@ const identical=(a:LinearTerm[],b:LinearTerm[])=>{
  return first.size===second.size&&[...first].every(([index,value])=>second.get(index)===value);
 };
 
-/** The fitted output is common to both reports. Only the certified report
- * asks for coordinate-wise outer bounds and derives zero-length envelopes. */
+export function fittedMarginalGroup(ref:Prepared,draft:MarginalReportTarget,g:MarginalInternalGroup,share:number,target:number):SangerMarginalGroup{
+ const bases=draft.qs.map(p=>{
+  const estimate=g.bases.get(p)!.map(form=>g.fraction?Math.max(0,evaluate(form,draft.point))/g.fraction:0);
+  return {position:ref.reverse?ref.input.sequence.length-ref.offset-p-1:ref.offset+p,
+   estimate:ref.reverse?estimate.reverse():estimate,lower:[],upper:[]};
+ });
+ return {id:g.id,reference:ref.name,target:ref.reverse?ref.cuts.length-target:target+1,size:g.size,
+  fraction:g.fraction/share,fractionRange:[0,1],bases,scope:'read-cycle-by-length',boundMethod:'deferred-report-envelope',
+  status:'incomplete',representative:fittedMarginalRepresentative(g,draft.point,ref,share,(start,end,inserted)=>marginalInputEvent(ref,start,end,inserted,target))};
+}
+
+/** Certify only the requested records while retaining the whole physical model. */
 export function reportMarginalBases(
  context:Pick<MarginalSession,'refs'|'optimizer'>,
- draft:MarginalTargetState&{qs:number[];signatures:Map<number,number>},
+ draft:MarginalReportTarget,
  records:MarginalReportFamily[],groups:SangerMarginalGroup[],target:number,budget:number,
- pointReport:boolean,solver:MarginalLinearSolver,progress:(stage:string)=>void,
+ solver:MarginalLinearSolver,progress:(stage:string)=>void,
  recordOptimization:(entry:Optimization[number])=>void,
+ localBounds:ReturnType<typeof localBoundCertificates>,
 ){
- const {refs,optimizer}=context,{program,point,qs,signatures}=draft;
-   if(pointReport){
-    for(const {g,share} of records){
-     const ref=refs[g.reference],bases:SangerMarginalGroup['bases']=[];
-     for(const p of qs){
-      const estimate=g.bases.get(p)!.map(form=>g.fraction?Math.max(0,evaluate(form,point))/g.fraction:0);
-      bases.push({position:ref.reverse?ref.input.sequence.length-ref.offset-p-1:ref.offset+p,
-       estimate:ref.reverse?estimate.reverse():estimate,lower:[],upper:[]});
-     }
-     groups.push({id:g.id,reference:ref.name,target:ref.reverse?ref.cuts.length-target:target+1,size:g.size,
-      fraction:g.fraction/share,fractionRange:[0,1],bases,scope:'read-cycle-by-length',boundMethod:'deferred-report-envelope',
-      status:'incomplete',representative:fittedMarginalRepresentative(g,point,ref,share,(start,end,inserted)=>marginalInputEvent(ref,start,end,inserted,target))});
-    }
-    return;
-   }
-   const localBounds=localBoundCertificates(program,point,draft.groups,optimizer);let fallbackQueries=0,fallbackSeconds=0;
+ const {refs}=context,{program,point,qs,signatures}=draft;
+ let fallbackQueries=0,fallbackSeconds=0;
    const certifiedBound=(q:number,terms:LinearTerm[],maximum=false)=>{const bound=localBounds.outerBound(q,terms,maximum);if(bound!==undefined)return bound;const started=performance.now();fallbackQueries++;try{return solver.solve(terms,maximum).value;}finally{fallbackSeconds+=(performance.now()-started)/1000;}};
   try{
    const endpointWitness=marginalEndpointWitnesses(program,point),boundCache=new Map<string,[number,number]>();
@@ -65,5 +63,5 @@ export function reportMarginalBases(
     if(ref.reverse)result.bases=result.bases.map(p=>({...p,estimate:[...p.estimate].reverse(),lower:[...p.lower].reverse(),upper:[...p.upper].reverse()}));
     groups.push(result);
    }
-  }finally{recordOptimization({target:target+1,variables:program.upper.length,rows:program.rows.length,coefficients:program.rows.reduce((n,r)=>n+r.terms.length,0),bounds:{geometrySolves:localBounds.geometryCache?.solves||0,geometryCacheHits:localBounds.geometryCache?.hits||0,localQueries:localBounds.stats.queries,localSeconds:localBounds.stats.seconds,fallbackQueries,fallbackSeconds},solver:structuredClone(solver.diagnostics)});localBounds.dispose();}
+  }finally{recordOptimization({target:target+1,variables:program.upper.length,rows:program.rows.length,coefficients:program.rows.reduce((n,r)=>n+r.terms.length,0),bounds:{geometrySolves:localBounds.geometryCache?.solves||0,geometryCacheHits:localBounds.geometryCache?.hits||0,localQueries:localBounds.stats.queries,localSeconds:localBounds.stats.seconds,fallbackQueries,fallbackSeconds},solver:structuredClone(solver.diagnostics)});}
 }

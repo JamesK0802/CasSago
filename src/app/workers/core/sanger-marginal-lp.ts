@@ -209,9 +209,9 @@ export class MarginalLinearSolver {
   const starts=[0],indices:number[]=[],values:number[]=[];rows.forEach((row,k)=>{for(const[i,w]of row.terms){indices.push(i);values.push(w);this.incidence.get(i)?.push([offset+k,w]);}starts.push(indices.length);});this.native.addRows({numRows:rows.length,lower:rows.map(r=>r.lower),upper:rows.map(r=>r.upper),matrix:{format:'csr',numRows:rows.length,numCols:this.program.upper.length,starts,indices,values}});
  }
  get hasLargeFlatConicRoute(){return !!this.fullCompetitor?.conic&&this.program.upper.length>=100_000;}
- prefetchLinear(queries:{terms:LinearTerm[];maximize:boolean}[]):Promise<void>|undefined{
+ prefetchLinear(queries:{terms:LinearTerm[];maximize:boolean}[],allowSingle=false):Promise<void>|undefined{
   if(!this.optimizer.conic?.linearBatch||this.program.upper.length<100_000)return;
-  return (this.fullCompetitor?.conic??this.conic)?.prefetchLinear(queries,true);
+  return (this.fullCompetitor?.conic??this.conic)?.prefetchLinear(queries,true,allowSingle);
  }
  prefetchBounds(forms:LinearTerm[][]):Promise<void>|undefined{
   if(!this.optimizer.conic?.linearBatch)return;

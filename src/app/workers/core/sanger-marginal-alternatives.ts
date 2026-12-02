@@ -63,7 +63,11 @@ function seedBound(s:Search,node:Node){const e=s.group.edges[node.edge],free=s.f
  * A time slice retains the frontier and returns incomplete, not "exhausted". */
 export function marginalAlternativePage(result:SangerAnalysisResult,groupId:string,cursor=0,progress:(s:string)=>void=()=>{},timeSliceSeconds=20):SangerMarginalPage{
  const started=performance.now();if(!Number.isInteger(cursor)||cursor<0)throw Error('Invalid alternative cursor.');const session=marginalSessions.get(result);if(!session)throw Error('The measured analysis session is unavailable. Analyze the original traces before requesting alternatives.');const child=result.marginalGroups?.flatMap(g=>g.displayComponents||[]).find(c=>c.id===groupId),parentId=child?groupId.split('::profile:')[0]:groupId.endsWith('::sub')?groupId.slice(0,-5):groupId,target=session.targets.find(t=>t.groups.some(g=>g.id===parentId)),group=target?.groups.find(g=>g.id===parentId);if(!target||!group)throw Error('Select an existing reference/target length group.');
- let s=session.pages.get(groupId)as Search|undefined;if(!s){s=createSearch(session,target,group);s.onlySub=groupId.endsWith('::sub');s.selection=child?.selection;session.pages.set(groupId,s);}if(cursor>s.candidates.length)throw Error('Alternative cursor is beyond the computed frontier.');const wanted=cursor+PAGE_SIZE;let incomplete=false,message:string|undefined;
+ let s=session.pages.get(groupId)as Search|undefined;if(!s){
+  const reported=result.marginalGroups?.find(g=>g.id===parentId),share=session.shares[group.reference];
+  const range=reported?.status==='bounded'&&reported.boundMethod!=='deferred-report-envelope'
+   ?reported.fractionRange.map(v=>v*share) as [number,number]:group.fractionRange;
+  s=createSearch(session,target,{...group,fractionRange:range});s.onlySub=groupId.endsWith('::sub');s.selection=child?.selection;session.pages.set(groupId,s);}if(cursor>s.candidates.length)throw Error('Alternative cursor is beyond the computed frontier.');const wanted=cursor+PAGE_SIZE;let incomplete=false,message:string|undefined;
  const expired=()=>performance.now()-started>=timeSliceSeconds*1000;
  try{
   while(s.candidates.length<wanted&&!s.exhausted){

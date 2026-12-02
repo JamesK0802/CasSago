@@ -49,15 +49,15 @@ export class VerifiedConicSolver {
  prefetchBounds(forms:LinearTerm[][]){
   return this.prefetchLinear(forms.flatMap(terms=>[{terms,maximize:false},{terms,maximize:true}]));
  }
- async prefetchLinear(queries:{terms:LinearTerm[];maximize:boolean}[],compile=false){
+ async prefetchLinear(queries:{terms:LinearTerm[];maximize:boolean}[],compile=false,allowSingle=false){
   this.prefetched.clear();
   const batch=this.runtime.linearBatch;
-  if(!batch||!this.runtime.fallback||this.primaryTimedOut||queries.length<2||this.p.quadraticCost?.length||!(this.timeLimit>0))return;
+  if(!batch||!this.runtime.fallback||this.primaryTimedOut||queries.length<(allowSingle?1:2)||this.p.quadraticCost?.length||!(this.timeLimit>0))return;
   const m=this.compiled??(compile&&this.p.upper.length>=100_000?(this.compiled=this.compile()):undefined);
   if(!m||m.n<100_000)return;
   const settings=this.settings(this.timeLimit,1e-8);
   const objectives=new Map(queries.map(({terms,maximize})=>[JSON.stringify([maximize,terms]),{terms,maximize}]));
-  if(objectives.size<2)return;
+  if(objectives.size<(allowSingle?1:2))return;
   const requests=[...objectives].map(([key,{terms,maximize}])=>({key,cost:this.cost(terms,maximize,m)}));
   this.runtime.releaseMemory?.();
   try{

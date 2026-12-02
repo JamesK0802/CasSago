@@ -65,3 +65,28 @@ it('exports length evidence and unresolved placements for small classes without 
 
 it('adds the optional opposite pair to the same automatic payload and requires all its files',()=>{const w=workers(),p=create();p.loadDemo(true);p.addOpposite();p.run();expect(w).toHaveLength(0);expect(p.error).toContain('opposite');p.oppositePrimer='ACGTACGTACGTACGT';p.oppositeSample=p.sample;p.oppositeControl=p.control;p.run();const data=w[0].postMessage.mock.calls[0][0];expect(data.additionalReads).toHaveLength(1);expect(data.additionalReads[0].primer).toBe(p.oppositePrimer);expect(data.jointEngine).toBeUndefined();p.cancel();p.clearOpposite();expect(p.oppositeSample).toBeNull();expect(p.oppositeControl).toBeNull();});
 it('posts two corresponding targets without a mode selector',()=>{const w=workers(),p=create();p.loadDemo(true);for(const ref of p.references)ref.targets+=', 420';p.run();expect(p.error).toBe('');expect(w[0].postMessage.mock.calls[0][0].references.every((r:any)=>r.cuts.length===2)).toBe(true);p.cancel();});
+
+it('ignores the saved analysis mode and requests a selected group from the fitted worker',()=>{
+ const w=workers(),panel=create();
+ panel.loadDemo();
+ panel.initialConfiguration={...panel.captureConfiguration(),marginalReport:'certified-ranges'} as any;
+ expect(panel.captureConfiguration()).not.toHaveProperty('marginalReport');
+ panel.run();
+ expect(w[0].postMessage.mock.calls[0][0]).not.toHaveProperty('marginalReport');
+ const group={id:'marginal:0:0:-1',reference:'A',target:1,status:'incomplete',fraction:.4};
+ w[0].onmessage({data:{type:'result',result:{marginalReport:'fitted-points',marginalGroups:[group]}}});
+ expect(w[0].terminate).not.toHaveBeenCalled();
+ panel.requestMarginalDetail(group.id);
+ const request=w[0].postMessage.mock.calls.at(-1)![0];
+ expect(request).toMatchObject({action:'marginal-detail',groupId:group.id});
+ w[0].onmessage({data:{type:'marginal-detail',requestId:request.requestId-1,detail:{group:{...group,status:'bounded'}}}});
+ expect(panel.result?.marginalGroups?.[0].status).toBe('incomplete');
+ const substitution={reference:'A',target:1,scope:'all-length-groups',fractionRange:[0,.02]};
+ w[0].onmessage({data:{type:'marginal-detail',requestId:request.requestId,detail:{group:{...group,status:'bounded'},substitution}}});
+ expect(panel.result?.marginalGroups?.[0].status).toBe('bounded');
+ expect(panel.result?.substitutionSummaries).toEqual([substitution]);
+ panel.requestCertifiedExport();
+ expect(w[0].postMessage.mock.calls.at(-1)![0].action).toBe('marginal-report');
+ panel.ngOnDestroy();
+ expect(w[0].terminate).toHaveBeenCalledOnce();
+});

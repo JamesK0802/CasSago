@@ -1,30 +1,52 @@
+import {applyMarginalGroupDetail} from '../utils/sanger-marginal-detail';
+import {certifyMarginalGroup,certifyMarginalReport} from './core/sanger-marginal-details';
 import {retrieveMarginalTruth} from './core/sanger-marginal-truth-retrieval';
 /// <reference lib="webworker" />
 import{certifyNativeBenchmark}from'../utils/sanger-native-signal-certificate';
 import{assessSangerBenchmark}from'../utils/sanger-benchmark-assessment';
-import {analyzeAutomaticSangerInWorker} from './core/sanger-automatic';
-import type {ConicBatch} from './core/sanger-conic-batch';
+import {fitAutomaticSanger} from './core/sanger-automatic';
+import type {ConicBatch,ConicBatchModel} from './core/sanger-conic-batch';
 import {marginalSessions} from './core/sanger-marginal-engine';
 import {marginalAlternativePage} from './core/sanger-marginal-alternatives';
 import type {SangerAnalysisResult} from '../models/sanger-analysis';
 let lastResult:SangerAnalysisResult|undefined;
 let optimizer:Promise<any>|undefined;
 let releaseConicMemory:(()=>void)|undefined;
+type BoundWorker={worker:Worker;loaded:boolean};
+let keepBoundWorkers=false;
+let preparedBounds:{starts:ConicBatchModel['starts'];settings:string;lanes:BoundWorker[]}|undefined;
+
+function closePreparedBounds(){
+ if(preparedBounds)for(const lane of preparedBounds.lanes)lane.worker.terminate();
+ preparedBounds=undefined;
+}
+
 const parallelBounds=(workerLimit:number):ConicBatch=>async(model,costs,settings)=>{
- const workers:Worker[]=[];
+ const retain=keepBoundWorkers&&!model.pValues.length;
+ if(preparedBounds&&(preparedBounds.starts!==model.starts||preparedBounds.settings!==settings||!retain))closePreparedBounds();
+ if(retain)preparedBounds??={starts:model.starts,settings,lanes:[]};
+ const workers=preparedBounds?.lanes??[];
+ const laneCount=Math.min(workerLimit,costs.length);
  try{
-  const laneCount=Math.min(workerLimit,costs.length);
-  const lanes=Array.from({length:laneCount},(_,lane)=>costs.filter((_,index)=>index%laneCount===lane));
-  const results=await Promise.all(lanes.map(costs=>new Promise<unknown[]>((resolve,reject)=>{
+  while(workers.length<laneCount){
    const worker=new Worker(new URL('sanger-conic-bound.worker.mjs',self.location.href),{type:'module'});
-   workers.push(worker);
-   worker.onmessage=({data})=>Array.isArray(data)?resolve(data):reject(Error('Conic batch failed.'));
+   workers.push({worker,loaded:false});
+  }
+  const results=await Promise.all(workers.slice(0,laneCount).map((lane,index)=>new Promise<unknown[]>((resolve,reject)=>{
+   const {worker}=lane,laneCosts=costs.filter((_,i)=>i%laneCount===index);
+   worker.onmessage=({data})=>{
+    if(Array.isArray(data)){lane.loaded=true;resolve(data);}
+    else reject(Error('Conic batch failed.'));
+   };
    worker.onerror=reject;
    worker.onmessageerror=reject;
-   worker.postMessage({model,costs,settings});
+   worker.postMessage({model:lane.loaded?undefined:model,costs:laneCosts,settings,retain});
   })));
   return costs.map((_,index)=>results[index%laneCount][Math.floor(index/laneCount)]);
- }finally{for(const worker of workers)worker.terminate();}
+ }catch(error){
+  closePreparedBounds();
+  throw error;
+ }finally{if(!retain)for(const lane of workers)lane.worker.terminate();}
 };
 const boundWorkerLimit=()=>{
  const memory=(navigator as WorkerNavigator&{deviceMemory?:number}).deviceMemory??0;
@@ -51,11 +73,34 @@ const localOptimizer=()=>optimizer??=import(/* @vite-ignore */new URL('vendor/hi
  }catch{/* The established verified kernel remains available. */}
  return engine;
 });
+async function complete<T>(steps:Generator<Promise<void>,T>):Promise<T>{
+ try{
+  for(let step=steps.next();;step=steps.next()){
+   if(step.done)return step.value;
+   await step.value;
+  }
+ }finally{steps.return(undefined as never);}
+}
 let active=false;
 addEventListener('message',async({data})=>{
- if(active){postMessage({type:'error',requestId:data.requestId,message:'Wait for the active Sanger request to finish.'});return;}
+ const errorType=data.action==='marginal-truth'?'marginal-truth-error':'error';
+ if(active){postMessage({type:errorType,requestId:data.requestId,message:'Wait for the active Sanger request to finish.'});return;}
  active=true;
+ keepBoundWorkers=data.action==='marginal-detail';
  try{
+  if(data.action==='marginal-detail'||data.action==='marginal-report'){
+   if(!lastResult)throw Error('Analyze the original traces before requesting certified ranges.');
+   const progress=(stage:string)=>postMessage({type:'marginal-progress',requestId:data.requestId,stage});
+   if(data.action==='marginal-detail'){
+    const detail=await complete(certifyMarginalGroup(lastResult,data.groupId,progress,true));
+    Object.assign(lastResult,applyMarginalGroupDetail(lastResult,detail));
+    postMessage({type:data.action,detail,requestId:data.requestId});
+   }else{
+    const result=await complete(certifyMarginalReport(lastResult,progress,true));
+    postMessage({type:data.action,result,requestId:data.requestId});
+   }
+   return;
+  }
   if(data.action==='marginal-truth'){if(!lastResult)throw Error('Analyze the original traces before checking GT retrieval.');const retrieval=retrieveMarginalTruth(lastResult,data.annotations,s=>postMessage({type:'marginal-truth-progress',requestId:data.requestId,stage:s}));postMessage({type:'marginal-truth',retrieval,requestId:data.requestId});return;}
   if(data.action==='marginal-alternatives'){
    if(!lastResult)throw Error('Analyze the original traces before requesting alternatives.');
@@ -74,8 +119,8 @@ addEventListener('message',async({data})=>{
   // physical model before constructing its replacement, even if UI rows remain.
   if(lastResult)marginalSessions.delete(lastResult);
   lastResult=undefined;
-  const result=await analyzeAutomaticSangerInWorker(data,(stage:string)=>postMessage({type:'progress',stage}),solver);
+  const result=fitAutomaticSanger(data,(stage:string)=>postMessage({type:'progress',stage}),solver);
   lastResult=result;postMessage({type:'result',result});
- }catch(error){postMessage({type:data.action==='marginal-truth'?'marginal-truth-error':'error',requestId:data.requestId,message:error instanceof Error?error.message:String(error)});}
- finally{try{releaseConicMemory?.();}finally{active=false;}}
+ }catch(error){postMessage({type:errorType,requestId:data.requestId,message:error instanceof Error?error.message:String(error)});}
+ finally{try{closePreparedBounds();releaseConicMemory?.();}finally{keepBoundWorkers=false;active=false;}}
 });

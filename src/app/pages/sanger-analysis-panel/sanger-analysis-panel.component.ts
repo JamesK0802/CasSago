@@ -1,3 +1,4 @@
+import {applyMarginalGroupDetail} from '../../utils/sanger-marginal-detail';
 import {zeroLengthDisplay} from '../../utils/sanger-zero-length-display';
 import {sangerGtDisplay} from '../../utils/sanger-gt-display';
 import {effectiveSangerExclusions,sangerScopeKey,sangerScopeExcluded,SangerCurationScope} from '../../utils/sanger-curation-scopes';
@@ -7,7 +8,7 @@ import {sangerTruthResult} from '../../utils/sanger-truth-result';
 import {SangerWindowCheckComponent} from '../../components/sanger-window-check/sanger-window-check.component';
 import {referenceWorkbook,readReferenceWorkbook} from '../../utils/sanger-reference-workbook';
 import {sangerCurationView,sangerGroupKey} from '../../utils/sanger-curation';
-import {parseSangerReport} from '../../utils/sanger-report';
+import {parseSangerReport,omitDeferredMarginalRange} from '../../utils/sanger-report';
 import {homoeologSimilarity,projectHomoeologPosition} from '../../workers/core/homoeolog';
 import {compareReferences} from '../../workers/core/reference-comparison';
 import type{assessSangerBenchmark}from'../../utils/sanger-benchmark-assessment';
@@ -39,8 +40,8 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  @ViewChild('signalWorkspace') signalWorkspace?:ElementRef<HTMLElement>;
  @Input() sessionId=1;
  @Input() resultsOnly=false;
- @Input() set initialConfiguration(value:ReturnType<SangerAnalysisPanelComponent['captureConfiguration']>|undefined){if(value){Object.assign(this,structuredClone(value));this.centerPreview();}}
- captureConfiguration(){return structuredClone({references:this.references,primer:this.primer,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,window:this.window,indelThreshold:this.indelThreshold,marginalReport:this.marginalReport,customWindowEnabled:this.customWindowEnabled,customWindowLeft:this.customWindowLeft,customWindowRight:this.customWindowRight,sample:this.sample,control:this.control,oppositeEnabled:this.oppositeEnabled,oppositePrimer:this.oppositePrimer,oppositeSample:this.oppositeSample,oppositeControl:this.oppositeControl,rawFiles:this.rawFiles,syntheticTruth:this.syntheticTruth,benchmarkEnabled:this.benchmarkEnabled,benchmarkTruth:this.benchmarkTruth,truthName:this.truthName,demoLabel:this.demoLabel});}
+ @Input() set initialConfiguration(value:ReturnType<SangerAnalysisPanelComponent['captureConfiguration']>|undefined){if(value){const restored=structuredClone(value);for(const key of Object.keys(this.captureConfiguration()) as (keyof typeof restored)[]){if(Object.hasOwn(restored,key))Object.assign(this,{[key]:restored[key]});}this.centerPreview();}}
+ captureConfiguration(){return structuredClone({references:this.references,primer:this.primer,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,window:this.window,indelThreshold:this.indelThreshold,customWindowEnabled:this.customWindowEnabled,customWindowLeft:this.customWindowLeft,customWindowRight:this.customWindowRight,sample:this.sample,control:this.control,oppositeEnabled:this.oppositeEnabled,oppositePrimer:this.oppositePrimer,oppositeSample:this.oppositeSample,oppositeControl:this.oppositeControl,rawFiles:this.rawFiles,syntheticTruth:this.syntheticTruth,benchmarkEnabled:this.benchmarkEnabled,benchmarkTruth:this.benchmarkTruth,truthName:this.truthName,demoLabel:this.demoLabel});}
 
  @Output() resultReady=new EventEmitter<void>();
  @Output() newAnalysisRequested=new EventEmitter<void>();
@@ -58,7 +59,6 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
 
  private benchmarkCache?:{result:SangerAnalysisResult;truth:BenchmarkTruth;threshold:number;rows:SynthComparison[]};
  advancedOpen=false;
- marginalReport:NonNullable<AutomaticSangerInput['marginalReport']>='fitted-points';
  primer='';maxDeletion=10;maxInsertion=10;window=90;indelThreshold=2;
  get maxIndelSize(){return Math.max(this.maxDeletion,this.maxInsertion);}
  set maxIndelSize(value:number){this.maxDeletion=Number(value);this.maxInsertion=Number(value);}
@@ -94,18 +94,86 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  readonly phases=['Register reads','Calibrate signal','Fit groups','Check evidence'];
  readonly bases=TRACE_BASES;readonly colours:Record<string,string>={A:'#00996d',C:'#187bbb',G:'#344454',T:'#de6259'};
  marginalPages:Record<string,import('../../models/sanger-analysis').SangerMarginalPage>={};marginalBusy:string|null=null;marginalError='';private marginalWorker:Worker|null=null;private marginalRequest=0;
- pauseMarginal(){this.marginalRequest++;this.marginalBusy=null;}
- requestMarginal(event:{groupId:string;cursor:number}){if(this.marginalBusy)return;if(!this.marginalWorker){this.marginalError='Analyze the original traces again to calculate sequence alternatives.';return;}this.marginalBusy=event.groupId;this.marginalError='';this.marginalWorker.postMessage({action:'marginal-alternatives',...event,requestId:++this.marginalRequest});}
+ private continueAlternatives=true;
+ private queuedDetail:string|null=null;
+ marginalDetailStage='';
+ get canCertifyMarginals(){return !!this.marginalWorker&&!!this.result?.marginalReport;}
+ pauseMarginal(){this.continueAlternatives=false;}
+ requestMarginal(event:{groupId:string;cursor:number}){
+  if(this.marginalBusy||this.marginalTruthBusy)return;
+  if(!this.marginalWorker){this.marginalError='Analyze the original traces again to calculate sequence alternatives.';return;}
+  this.continueAlternatives=true;
+  this.sendMarginal('marginal-alternatives',event.groupId,{cursor:event.cursor});
+ }
+ requestMarginalDetail(groupId:string){
+  if(!this.canCertifyMarginals||this.result?.marginalGroups?.find(g=>g.id===groupId)?.status!=='incomplete')return;
+  if(this.marginalBusy||this.marginalTruthBusy){if(this.marginalBusy!==groupId)this.queuedDetail=groupId;return;}
+  this.sendMarginal('marginal-detail',groupId);
+ }
+ requestCertifiedBenchmark(){
+  if(this.canCertifyMarginals&&this.benchmarkTruth&&!this.marginalBusy&&!this.marginalTruthBusy)this.sendMarginal('marginal-report','benchmark');
+ }
+ requestCertifiedExport(){
+  if(this.canCertifyMarginals&&!this.marginalBusy&&!this.marginalTruthBusy)this.sendMarginal('marginal-report','report');
+ }
+ private sendMarginal(action:string,groupId:string,extra:object={}){
+  this.marginalBusy=groupId;this.marginalError='';this.marginalDetailStage='Calculating certified detail';
+  this.marginalWorker?.postMessage({action,groupId,...extra,requestId:++this.marginalRequest});
+ }
+ private runQueuedDetail(){
+  if(this.marginalBusy||this.marginalTruthBusy||!this.queuedDetail)return;
+  const groupId=this.queuedDetail;
+  this.queuedDetail=null;
+  this.requestMarginalDetail(groupId);
+ }
  marginalTruthRetrieval:import('../../models/sanger-analysis').SangerTruthRetrieval|null=null;marginalTruthBusy=false;marginalTruthError='';private retrievalRequest=0;private retrievalSource:SangerAnalysisResult|null=null;private retrievalTruth:BenchmarkTruth|null=null;
  private requestTruthRetrieval(){
-  if(!this.result?.marginalGroups||!this.benchmarkTruth)return;if(this.retrievalSource===this.result&&this.retrievalTruth===this.benchmarkTruth)return;this.retrievalSource=this.result;this.retrievalTruth=this.benchmarkTruth;this.marginalTruthRetrieval=null;this.marginalTruthError='';
+  if(this.marginalBusy||!this.result?.marginalGroups||!this.benchmarkTruth)return;if(this.retrievalSource===this.result&&this.retrievalTruth===this.benchmarkTruth)return;this.retrievalSource=this.result;this.retrievalTruth=this.benchmarkTruth;this.marginalTruthRetrieval=null;this.marginalTruthError='';
   if(!this.marginalWorker){this.marginalTruthError='Analyze the original traces to verify GT group retrieval.';return;}this.marginalTruthBusy=true;this.marginalWorker.postMessage({action:'marginal-truth',annotations:sangerTruthResult(this.result,this.benchmarkTruth).annotations,requestId:++this.retrievalRequest});
  }
- private retainMarginalWorker(worker:Worker){this.marginalWorker=worker;this.worker=null;worker.onmessage=({data})=>{if(this.marginalWorker!==worker)return;
-  if(data.type.startsWith('marginal-truth')){if(data.requestId!==this.retrievalRequest)return;if(data.type==='marginal-truth'){this.marginalTruthRetrieval=data.retrieval;this.marginalTruthBusy=false;}else if(data.type==='marginal-truth-error'){this.marginalTruthError=data.message;this.marginalTruthBusy=false;}}
-  else{if(data.requestId!==this.marginalRequest)return;if(data.type==='marginal-alternatives'){this.marginalPages={...this.marginalPages,[data.page.groupId]:data.page};this.marginalBusy=null;if(!data.page.complete&&!data.page.exhausted&&data.page.message?.startsWith('Search is incomplete'))this.requestMarginal({groupId:data.page.groupId,cursor:data.page.cursor});}else if(data.type==='error'){this.marginalError=data.message;this.marginalBusy=null;}}
-  this.changeDetector.markForCheck();};worker.onerror=()=>{if(this.marginalWorker===worker){this.marginalError='Alternative calculation failed. Analyze the original traces again.';this.marginalBusy=null;this.marginalTruthError='GT retrieval verification did not complete.';this.marginalTruthBusy=false;this.changeDetector.markForCheck();}};}
- private clearMarginalSession(){this.marginalTruthRetrieval=null;this.marginalTruthBusy=false;this.marginalTruthError='';this.retrievalSource=null;this.retrievalTruth=null;this.retrievalRequest++;this.marginalWorker?.terminate();this.marginalWorker=null;this.marginalPages={};this.marginalBusy=null;this.marginalError='';this.marginalRequest++;}
+ private retainMarginalWorker(worker:Worker){
+  this.marginalWorker=worker;this.worker=null;
+  worker.onmessage=({data})=>{
+   if(this.marginalWorker!==worker)return;
+   if(data.type.startsWith('marginal-truth')){
+    if(data.requestId!==this.retrievalRequest)return;
+    if(data.type==='marginal-truth'){this.marginalTruthRetrieval=data.retrieval;this.marginalTruthBusy=false;}
+    else if(data.type==='marginal-truth-error'){this.marginalTruthError=data.message;this.marginalTruthBusy=false;}
+   }else{
+    if(data.requestId!==this.marginalRequest)return;
+    if(data.type==='marginal-progress')this.marginalDetailStage=data.stage;
+    else{
+     const requested=this.marginalBusy;
+     this.marginalBusy=null;
+     if(data.type==='marginal-detail'&&this.result){
+      const previous=this.result;
+      this.result=applyMarginalGroupDetail(previous,data.detail);
+      if(this.assessmentResult===previous)this.assessmentResult=this.result;
+      if(this.retrievalSource===previous)this.retrievalSource=this.result;
+      if(this.originalResult===previous)this.originalResult=this.result;
+     }else if(data.type==='marginal-report'){
+      if(requested==='benchmark')this.checkBenchmark(data.result);
+      else this.exportJson(data.result);
+     }
+     else if(data.type==='marginal-alternatives'){
+      const page=data.page;
+      this.marginalPages={...this.marginalPages,[page.groupId]:page};
+      if(this.continueAlternatives&&!this.queuedDetail&&!page.complete&&!page.exhausted&&page.message?.startsWith('Search is incomplete'))this.requestMarginal({groupId:page.groupId,cursor:page.cursor});
+     }else if(data.type==='error')this.marginalError=data.message;
+    }
+   }
+   this.runQueuedDetail();
+   if(!this.marginalBusy&&this.assessmentResult===this.result&&this.benchmarkEnabled)this.requestTruthRetrieval();
+   this.changeDetector.markForCheck();
+  };
+  worker.onerror=()=>{
+   if(this.marginalWorker!==worker)return;
+   this.clearMarginalSession();
+   this.marginalError='The analysis session ended. Analyze the original traces to calculate more detail.';
+   this.changeDetector.markForCheck();
+  };
+ }
+ private clearMarginalSession(){this.queuedDetail=null;this.marginalDetailStage='';this.marginalTruthRetrieval=null;this.marginalTruthBusy=false;this.marginalTruthError='';this.retrievalSource=null;this.retrievalTruth=null;this.retrievalRequest++;this.marginalWorker?.terminate();this.marginalWorker=null;this.marginalPages={};this.marginalBusy=null;this.marginalError='';this.marginalRequest++;}
  private worker:Worker|null=null;private reads:Record<TraceRole,number>={sample:0,control:0,oppositeSample:0,oppositeControl:0};private generation=0;
  private submitted:{references:AutomaticSangerInput['references'];primer:string;maxDeletion:number;maxInsertion:number;indelThreshold?:number;groupRecovery:boolean;sample:string;control:string;opposite?:{primer:string;sample:string;control:string}}|null=null;
  private plotResult:SangerAnalysisResult|null=null;private plotIndex=-1;private plotWindow=-1;private plots:SangerAnalysisResult['plots']=[];
@@ -147,11 +215,11 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
   if(typeof Worker==='undefined')throw Error('A browser with background-worker support is required.');
   if(this.oppositeEnabled&&(!this.oppositeSample||!this.oppositeControl||!this.oppositePrimer.trim()))throw Error('The opposite read pair needs its sequencing primer, edited trace and WT control.');
   const additionalReads=this.oppositeEnabled?[{primer:this.oppositePrimer,sample:this.oppositeSample!,control:this.oppositeControl!}]:undefined;
-  const payload:AutomaticSangerInput={groupRecovery:true,references,primer:this.primer,sample:this.sample,control:this.control,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,indelThreshold:this.indelThreshold,additionalReads,synthetic:this.synthetic,marginalReport:this.marginalReport};
+  const payload:AutomaticSangerInput={groupRecovery:true,references,primer:this.primer,sample:this.sample,control:this.control,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,indelThreshold:this.indelThreshold,additionalReads,synthetic:this.synthetic};
   this.clearMarginalSession();this.submitted={groupRecovery:true,references:references.map(r=>({...r})),primer:this.primer,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,indelThreshold:this.indelThreshold,sample:this.sample.name,control:this.control.name,...(this.oppositeEnabled?{opposite:{primer:this.oppositePrimer,sample:this.oppositeSample!.name,control:this.oppositeControl!.name}}:{})};this.result=null;this.busy=true;this.stageHistory=[];this.stage='Registering chromatograms';this.startedAt=Date.now();this.elapsedSeconds=0;this.progressPercent=0;this.progressTarget=0;this.updateProgress(this.stage);this.progressTicker=setInterval(()=>{this.elapsedSeconds=Math.floor((Date.now()-this.startedAt)/1000);this.progressPercent=smoothSangerProgress(this.progressPercent,this.progressTarget);this.changeDetector.markForCheck();},250);if(this.signalWorkspace)this.signalWorkspace.nativeElement.scrollIntoView({behavior:typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});const worker=new Worker(new URL('../../workers/sanger-analysis.worker',import.meta.url),{type:'module'});this.worker=worker;
   worker.onmessage=({data})=>{if(this.worker!==worker)return;if(data.type==='progress'){this.stage=data.stage;this.updateProgress(this.stage);if(this.stageHistory.at(-1)!==data.stage)this.stageHistory=[...this.stageHistory,data.stage].slice(-40);}else if(data.type==='result'){this.result=data.result;this.selectedAmplicon=0;this.selectedTargetIndex=0;this.plotResult=null;this.progressPercent=100;if(this.result?.marginalGroups)this.retainMarginalWorker(worker);this.stop();this.resultReady.emit();this.checkBenchmark();}else if(data.type==='error'||data.type==='blocked'){this.error=data.message||data.report?.reason||'Analysis failed.';this.stop();}this.changeDetector.markForCheck();};worker.onerror=()=>{if(this.worker===worker){this.error='Analysis worker failed. Review the input files.';this.stop();this.changeDetector.markForCheck();}};worker.postMessage({action:'automatic',...payload});
  }catch(e){this.error=e instanceof Error?e.message:String(e);this.stop();}}
- private checkBenchmark(){
+ private checkBenchmark(certified?:SangerAnalysisResult){
   // This worker is created only AFTER inference has returned. Truth and original
   // file bytes are never included in the automatic-analysis request.
   if(this.busy||!this.benchmarkEnabled||!this.benchmarkTruth||!this.result||!this.submitted||!this.rawFiles.control||!this.rawFiles.sample)return;
@@ -161,7 +229,7 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
    this.stop();this.requestTruthRetrieval();
   }else if(data.type==='error'){this.notice='Analysis completed; benchmark equivalence could not be certified.';this.stop();}this.changeDetector.markForCheck();};
   worker.onerror=()=>{if(this.worker===worker){this.notice='Analysis completed; benchmark comparison failed.';this.stop();this.changeDetector.markForCheck();}};
-  worker.postMessage({action:'benchmark',result,truth,references:this.submitted.references.map(r=>({...r,cuts:r.cuts||[r.cut]})),threshold:this.indelThreshold,controlBytes:this.rawFiles.control,sampleBytes:this.rawFiles.sample});
+  worker.postMessage({action:'benchmark',result:certified||result,truth,references:this.submitted.references.map(r=>({...r,cuts:r.cuts||[r.cut]})),threshold:this.indelThreshold,controlBytes:this.rawFiles.control,sampleBytes:this.rawFiles.sample});
  }
  private stop(){if(this.progressTicker){clearInterval(this.progressTicker);this.progressTicker=null;}this.worker?.terminate();this.worker=null;this.busy=false;}
  cancel(){this.stop();this.stage='';}
@@ -191,7 +259,7 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
   if(this.curated&&this.result){const v=sangerCurationView(this.result,index,target,this.effectiveExcludedGroups),row=v?.rows.find(r=>r.marginalRole===(kind==='wt'?'wt':'substitution'));if(split.split)value=row?.fraction??0;else value=v?.mass?value/v.mass:0;}return value;
  }
  wtRangeLabel(index=this.selectedAmplicon,target=this.selectedTargetIndex){const s=this.zeroDisplay(index,target);if(!s?.quantified||s.wtRange[1]-s.wtRange[0]<.0001)return null;const view=this.curated&&this.result?sangerCurationView(this.result,index,target,this.effectiveExcludedGroups):null;if(view&&s.split&&!view.rows.some(r=>r.marginalRole==='wt'))return null;const mass=view?.mass||1;return s.wtRange.map(v=>(Math.min(1,v/mass)*100).toFixed(2)).join('–')+'%';}
- fractionLabel(index:number,target:number,kind:'wt'|'substitution',value:number|null){const wt=kind==='wt'?this.zeroPoint(index,target,'wt'):null;if(wt!==null)return this.percentLabel(wt);const g=this.result?.annotations?.[index]?.marginalGroups?.find(g=>g.target===target+1&&g.size===0),globalSub=this.result?.substitutionSummaries?.find(s=>s.reference===this.result?.annotations?.[index]?.name&&s.target===target+1),range=kind==='wt'?g?.unmodifiedRange:globalSub?.fractionRange??g?.substitutionRange;if(range&&this.curated&&this.result&&!(kind==='substitution'&&globalSub)){const view=sangerCurationView(this.result,index,target,this.effectiveExcludedGroups),included=view?.rows.some(r=>r.id===g?.id);return !included?'0.00%':view?.mass?range.map(v=>(Math.min(1,v/view.mass)*100).toFixed(2)).join('–')+'%':'—';}return range?range.map(v=>(v*100).toFixed(2)).join('–')+'%':this.percentLabel(value);}
+ fractionLabel(index:number,target:number,kind:'wt'|'substitution',value:number|null){const wt=kind==='wt'?this.zeroPoint(index,target,'wt'):null;if(wt!==null)return this.percentLabel(wt);const g=this.result?.annotations?.[index]?.marginalGroups?.find(g=>g.target===target+1&&g.size===0),globalSub=this.result?.substitutionSummaries?.find(s=>s.reference===this.result?.annotations?.[index]?.name&&s.target===target+1),range=kind==='wt'?g?.unmodifiedRange:globalSub?.fractionRange;if(range&&this.curated&&this.result&&!(kind==='substitution'&&globalSub)){const view=sangerCurationView(this.result,index,target,this.effectiveExcludedGroups),included=view?.rows.some(r=>r.id===g?.id);return !included?'0.00%':view?.mass?range.map(v=>(Math.min(1,v/view.mass)*100).toFixed(2)).join('–')+'%':'—';}return range?range.map(v=>(v*100).toFixed(2)).join('–')+'%':this.percentLabel(value);}
  substitutionQuantificationUnresolved(index=this.selectedAmplicon,target=this.selectedTargetIndex){const s=this.result?.substitutionSummaries?.find(s=>s.reference===this.result?.annotations?.[index]?.name&&s.target===target+1);return !!s&&s.fractionRange[1]-s.fractionRange[0]>.020001;}
  percentLabel(value:number|null|undefined){return value===null||value===undefined?'—':(100*value).toFixed(2)+'%';}
  private summarySource:SangerAnalysisResult|null=null;private summaryFlags='';private summaryRows:ReturnType<SangerAnalysisPanelComponent['buildResultSummary']>=[];
@@ -306,11 +374,11 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  paneSummary(truth:boolean){return truth?this.truthDashboard?.summary||[]:this.gtDisplay?.summary||this.resultSummary;}
  paneSelectedSummary(truth:boolean){return this.paneSummary(truth).filter(row=>row.index===this.selectedAmplicon);}
  paneProfile(truth:boolean){const p=this.paneSummary(truth).find(row=>row.index===this.selectedAmplicon&&row.targetIndex===this.selectedTargetIndex)||this.emptyProfile,wt=!truth?this.zeroPoint(this.selectedAmplicon,this.selectedTargetIndex,'wt'):null;if(wt===null)return p;const cached=this.wtProfiles.get(p);if(cached?.wt===wt)return cached.value as typeof p;const value={...p,wt};this.wtProfiles.set(p,{wt,value});return value;}
- paneSubstitution(truth:boolean,index=this.selectedAmplicon,target=this.selectedTargetIndex){if(!truth&&this.result?.marginalGroups)return this.zeroPoint(index,target,'substitution');if(truth)return this.truthFor(this.resultReferences[index]?.name||'',target)?.substitution??null;if(this.curated)return this.substitutionFor(index,target);const a=this.paneAnalysis(false).annotations?.[index];return a?.estimable?a.components.filter(c=>{const es=(c.events||[]).filter(e=>e.target===target+1||e.target===0);return es.length&&es.every(e=>e.inserted===e.end-e.start);}).reduce((sum,c)=>sum+c.fraction,0):null;}
+ paneSubstitution(truth:boolean,index=this.selectedAmplicon,target=this.selectedTargetIndex){if(!truth&&this.result?.marginalGroups)return null;if(truth)return this.truthFor(this.resultReferences[index]?.name||'',target)?.substitution??null;if(this.curated)return this.substitutionFor(index,target);const a=this.paneAnalysis(false).annotations?.[index];return a?.estimable?a.components.filter(c=>{const es=(c.events||[]).filter(e=>e.target===target+1||e.target===0);return es.length&&es.every(e=>e.inserted===e.end-e.start);}).reduce((sum,c)=>sum+c.fraction,0):null;}
  paneSpectrum(truth:boolean){if(!truth)return this.spectrumComponents;const dashboard=this.truthDashboard;if(!dashboard)return [];const key=this.selectedAmplicon*10+this.selectedTargetIndex,cached=dashboard.spectra.get(key);if(cached)return cached;const annotation=dashboard.analysis.annotations?.[this.selectedAmplicon],bins=new Map<number,number>();for(const c of annotation?.components||[]){const size=c.pathSizes?.[this.selectedTargetIndex]??c.size;bins.set(size,(bins.get(size)||0)+c.fraction);}const components=[...bins].map(([size,fraction])=>({size,fraction}));dashboard.spectra.set(key,components);return components;}
 
  exportBenchmark(){if(this.comparison.length)this.download('CasSago_comparison.csv',benchmarkCsv(this.comparison),'text/csv');}
- exportJson(){if(this.result)this.download('CasSago_result.json',JSON.stringify({format:'casmango-sanger-result-v2',curation:{active:this.curated,excludedGroups:this.curated?this.excludedGroups:[],excludedScopes:this.curated?this.excludedScopes:[]},...(this.curated?{originalResult:this.originalResult}:{}),createdAt:new Date().toISOString(),execution:{elapsedSeconds:this.elapsedSeconds,stages:this.stageHistory},input:this.submitted,syntheticTruth:this.syntheticTruth,benchmark:{enabled:this.benchmarkEnabled,truthFile:this.truthName,comparison:this.comparison,assessment:this.assessmentResult===this.result?this.benchmarkAssessment:null},view:{gtDisplaySelections:this.gtDisplaySelections,window:this.window,indelThreshold:this.indelThreshold,customWindowEnabled:this.customWindowEnabled,customWindowLeft:this.customWindowLeft,customWindowRight:this.customWindowRight},bestPositions:(this.result.annotations||[]).map(a=>exactDisplayView(a,0,this.windowBounds,this.result!.exactAlternatives?.find(s=>s.reference===a.name))).flatMap(a=>a.rows.map(row=>({reference:a.name,pattern:row.patternLabel,sequenceKey:row.sequenceKey,sequenceState:row.sequenceState,size:row.size,fraction:row.fraction,fractionRange:row.fractionRange,position:row.positionLabel,events:row.representative?.events||[]}))),result:{...this.result,plots:this.displayedPlots}},null,2),'application/json');}
+ exportJson(result=this.result){if(result)this.download('CasSago_result.json',JSON.stringify({format:'casmango-sanger-result-v2',curation:{active:this.curated,excludedGroups:this.curated?this.excludedGroups:[],excludedScopes:this.curated?this.excludedScopes:[]},...(this.curated?{originalResult:this.originalResult}:{}),createdAt:new Date().toISOString(),execution:{elapsedSeconds:this.elapsedSeconds,stages:this.stageHistory},input:this.submitted,syntheticTruth:this.syntheticTruth,benchmark:{enabled:this.benchmarkEnabled,truthFile:this.truthName,comparison:this.comparison,assessment:result===this.result&&this.assessmentResult===this.result?this.benchmarkAssessment:null},view:{gtDisplaySelections:this.gtDisplaySelections,window:this.window,indelThreshold:this.indelThreshold,customWindowEnabled:this.customWindowEnabled,customWindowLeft:this.customWindowLeft,customWindowRight:this.customWindowRight},bestPositions:(result.annotations||[]).map(a=>exactDisplayView(a,0,this.windowBounds,result.exactAlternatives?.find(s=>s.reference===a.name))).flatMap(a=>a.rows.map(row=>({reference:a.name,pattern:row.patternLabel,sequenceKey:row.sequenceKey,sequenceState:row.sequenceState,size:row.size,fraction:row.fraction,fractionRange:row.fractionRange,position:row.positionLabel,events:row.representative?.events||[]}))),result:{...result,plots:this.displayedPlots}},omitDeferredMarginalRange,2),'application/json');}
  exportCsv(){
   const r=this.result;if(!r)return;
   if(this.curated){const rows:any[][]=[['Reference','Target','Group','Within-target fraction (%)','Indel (bp)','Sequence state','Events','Sequence key']];for(const [index,annotation] of (r.annotations||[]).entries())for(let target=0;target<(annotation.cuts?.length||1);target++){const view=sangerCurationView(r,index,target,this.effectiveExcludedGroups,this.windowBounds);view?.rows.forEach((row,i)=>rows.push([annotation.name,'T'+(target+1),i+1,100*row.fraction,row.size,row.sequenceState,JSON.stringify(row.representative?.events||[]),row.sequenceKey||'']));}this.download('CasSago_curated.csv',rows.map(row=>row.map(v=>'\"'+String(v).replace(/\"/g,'\"\"')+'\"').join(',')).join('\r\n'),'text/csv');return;}

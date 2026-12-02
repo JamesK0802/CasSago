@@ -6,8 +6,18 @@ function validateResult(value:any):asserts value is SangerAnalysisResult{
  if(value.pooled&&(!Array.isArray(value.pooled.amplicons)||value.pooled.amplicons.length!==value.annotations.length||value.pooled.amplicons.some((a:any,i:number)=>a.name!==value.annotations[i].name||!Array.isArray(a.components))))throw Error('Invalid pooled reference summary.');
  if(value.exactAlternatives&&(!Array.isArray(value.exactAlternatives)||value.exactAlternatives.some((set:any)=>typeof set.reference!=='string'||!Array.isArray(set.targets)||!Array.isArray(set.options)||!set.options.length||set.options.some((option:any)=>!Array.isArray(option.components)||!Array.isArray(option.exactFractions)))))throw Error('Invalid identical-signal candidates.');
 }
+/** Omit range placeholders from exported fitted and below-threshold groups. */
+export function omitDeferredMarginalRange(this:{boundMethod?:string;status?:string},key:string,value:unknown){
+ if(key==='fractionRange'&&this.boundMethod==='deferred-report-envelope')return undefined;
+ return value;
+}
 export function parseSangerReport(text:string){
  const report=JSON.parse(text);if(report?.format!=='casmango-sanger-result-v2')throw Error('Use a CasSago result JSON exported by this tool.');validateResult(report.result);if(report.originalResult)validateResult(report.originalResult);
+ for(const result of [report.result,report.originalResult]){
+  for(const groups of [result?.marginalGroups,...(result?.annotations||[]).map((a:import('../models/sanger-analysis').SangerAnnotation)=>a.marginalGroups)]){
+   for(const group of groups||[])if(group.boundMethod==='deferred-report-envelope'&&!group.fractionRange)group.fractionRange=[0,1];
+  }
+ }
  const curation=report.curation?.active===true?{active:true,excludedGroups:Array.isArray(report.curation.excludedGroups)?report.curation.excludedGroups.filter((v:unknown)=>typeof v==='string'):[],excludedScopes:Array.isArray(report.curation.excludedScopes)?report.curation.excludedScopes.filter((v:unknown)=>typeof v==='string'):[]}:null;
  if(curation&&!report.originalResult)throw Error('A curated report must include its original result.');
  return {result:report.result as SangerAnalysisResult,originalResult:(report.originalResult||null) as SangerAnalysisResult|null,curation,input:report.input,view:report.view,benchmark:report.benchmark,syntheticTruth:report.syntheticTruth};

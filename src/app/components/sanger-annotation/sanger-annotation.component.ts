@@ -37,7 +37,22 @@ export class SangerAnnotationComponent implements OnChanges,AfterViewChecked,OnD
  applyGroupMenu(excluded:boolean){if(this.groupMenu)this.applyGroups(this.groupMenu.ids,excluded);this.groupMenu=null;}
  ngOnDestroy(){this.cancelSweep();}
  @Input() marginalPages:Record<string,import('../../models/sanger-analysis').SangerMarginalPage>={};@Input() marginalBusy:string|null=null;@Input() marginalError='';@Output() alternativePaused=new EventEmitter<void>();@Output() alternativeRequested=new EventEmitter<{groupId:string;cursor:number}>();
- marginalBoundsOpen=new Set<string>();toggleMarginalBounds(row:SangerAnnotationRow){this.marginalBoundsOpen.has(row.id)?this.marginalBoundsOpen.delete(row.id):this.marginalBoundsOpen.add(row.id);}
+ @Output() marginalDetailRequested=new EventEmitter<string>();
+ marginalBoundsOpen=new Set<string>();
+ toggleMarginalBounds(row:SangerAnnotationRow){
+  if(this.boundsOpen(row)){
+   this.marginalBoundsOpen.delete(row.id);
+   if(row.marginalFamilyId)this.marginalBoundsOpen.delete(row.marginalFamilyId);
+   return;
+  }
+  this.marginalBoundsOpen.add(row.id);
+  if(row.marginal?.status==='incomplete')this.marginalDetailRequested.emit(row.id);
+ }
+ boundsOpen(row:SangerAnnotationRow){
+  if(this.marginalBoundsOpen.has(row.id))return true;
+  const family=row.marginalFamilyId;
+  return !!family&&this.marginalBoundsOpen.has(family)&&this.active?.rows.find(r=>r.marginalFamilyId===family)?.id===row.id;
+ }
  // Hide only positions whose fitted base AND feasible envelope are concentrated.
  // A 100% point with a broad envelope must stay visible. This is a display rule,
  // not a molecular uniqueness certificate, and never changes stored results.

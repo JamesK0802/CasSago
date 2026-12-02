@@ -7,10 +7,8 @@ import {spectralBoxCertificates} from './sanger-spectral-box-certificate';
 import {seedQuadraticTangents} from './sanger-quadratic-envelope';
 import {regionalLengthInitialization,type RegionalLengthWindow} from './sanger-regional-length-fit';
 import {originPrefixes} from './sanger-origin-prefix';
-import {reportMarginalBases,type MarginalReportFamily} from './sanger-marginal-base-report';
-import {collectWithinLengthDisplays} from './sanger-marginal-report';
+import {fittedMarginalGroup} from './sanger-marginal-base-report';
 import {simultaneousResidualLimit} from './sanger-marginal-noise';
-import {boundMarginalSubstitutions} from './sanger-marginal-substitution';
 import type {SangerAnalysisResult,SangerMarginalGroup,SangerJointEvent} from '../../models/sanger-analysis';
 import type {SignalPathInput,Prepared} from './sanger-path-common';
 import {prepare} from './sanger-path-common';
@@ -24,7 +22,8 @@ export interface MarginalEdge {prefixColumns?:number[];reference:number;target:n
 export interface MarginalInternalGroup {sharedInsertions?:boolean;flow?:Map<number,{unchanged:{base:number;column:number;cap:LinearTerm[]}[];changed:number[]}>;dye?:Map<number,LinearTerm[][]>;departures?:Map<number,LinearTerm[]>;id:string;reference:number;target:number;size:number;mass:LinearTerm[];bases:Map<number,LinearTerm[][]>;edges:MarginalEdge[];fraction:number;fractionRange:[number,number]}
 export interface MarginalMeasurement {position:number;forms:LinearTerm[][];total:LinearTerm[];observed:number[]}
 export interface MarginalTargetState {primaryPoint?:number[];measurements?:MarginalMeasurement[];program:MarginalProgram;groups:MarginalInternalGroup[];edges:MarginalEdge[];point:number[];positions:number[];tolerance:number}
-export interface MarginalSession {refs:Prepared[];shares:number[];targets:MarginalTargetState[];optimizer:SangerLinearOptimizer;pages:Map<string,unknown>}
+export interface MarginalReportTarget extends MarginalTargetState {qs:number[];signatures:Map<number,number>}
+export interface MarginalSession {refs:Prepared[];shares:number[];targets:MarginalReportTarget[];noise:number;budget:number;threshold:number;optimizer:SangerLinearOptimizer;pages:Map<string,unknown>}
 export const marginalSessions=new WeakMap<SangerAnalysisResult,MarginalSession>();
 /** Optional scientific diagnostics; no truth or inference policy is supplied. */
 export const marginalModelDiagnostics:{observe?:(model:{program:MarginalProgram;refs:Prepared[];shares:number[];targets:MarginalTargetState[];states:{size:number;column:number}[][][];noise:number;phaseSeed:{column:number;value:number}[];measurements:MarginalMeasurement[];spectralPositions:number[];departures:LinearTerm[]})=>void;primaryFit?:(proof:{point:number[];value:number;lower:number|undefined;shadow:number[];planes:{terms:LinearTerm[];upper:number}[]})=>void}={};
@@ -36,11 +35,11 @@ export function marginalInputEvent(ref:Prepared,start:number,end:number,inserted
  * Flanks identify length marginals; local geometry and base flows retain
  * uncertainty. No input allele count, truth, reporting threshold or synth selector
  * enters fitting. A single fitted display proposal is saved per family; further alternatives are lazy. */
-export function* marginalSangerSteps(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer,batchBounds:boolean,pointReport=false):Generator<Promise<void>,SangerAnalysisResult>{
+export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer):SangerAnalysisResult{
 
  const representativeRefit:NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['representativeRefit']>=[],optimization:NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['optimization']>=[],timings:{stage:string;seconds:number}[]=[],started=performance.now();let last=started,stage='Registering measured fluorescence';
  const tick=(next:string)=>{const now=performance.now();if(now>last)timings.push({stage,seconds:(now-last)/1000});last=now;stage=next;progress(next);};
- const {refs,report,maxDeletion,maxInsertion}=prepare(input.amplicons,input.primer,input.settings),observation=prepareMeasuredObservation(refs,input.control,input.sample,input.settings,s=>tick(s)),{raw,calibration,quality}=observation,shares=observation.shares.slice(),noise=Math.sqrt(observation.noise),analysisEnd=Math.min(observation.end,observation.c.length-maxDeletion*refs[0].cuts.length-1,quality.end-maxDeletion*refs[0].cuts.length-1),targets:MarginalTargetState[]=[],groups:SangerMarginalGroup[]=[],lengths:{size:number;fraction:number}[][][]=[],count=refs[0].cuts.length;let squaredError=0,signalVariance=0,signalRows=0,heldOutError=0,heldOutVariance=0,heldOutRows=0;
+ const {refs,report,maxDeletion,maxInsertion}=prepare(input.amplicons,input.primer,input.settings),observation=prepareMeasuredObservation(refs,input.control,input.sample,input.settings,s=>tick(s)),{raw,calibration,quality}=observation,shares=observation.shares.slice(),noise=Math.sqrt(observation.noise),analysisEnd=Math.min(observation.end,observation.c.length-maxDeletion*refs[0].cuts.length-1,quality.end-maxDeletion*refs[0].cuts.length-1),groups:SangerMarginalGroup[]=[],lengths:{size:number;fraction:number}[][][]=[],count=refs[0].cuts.length;let squaredError=0,signalVariance=0,signalRows=0,heldOutError=0,heldOutVariance=0,heldOutRows=0;
  let discordantPositions=0,maxPositionRmse=0;
  let regionalResponse=(h:number,p:number)=>1;
  const responseScale=shares.map(()=>1),emissions=observation.intensity.responses,emissionMeans=observation.intensity.novelByReference,cycleEnvelope=observation.intensity.cycleEnvelope,dyeAt=(h:number,p:number,dye:number[])=>observation.transferByReference.apply(h,p,dye).map(v=>v*responseScale[h]*regionalResponse(h,p)*cycleEnvelope(h,p)),emit=(h:number,shift:number,p:number)=>dyeAt(h,p,emissions[h][p-shift]?.map(v=>v/cycleEnvelope(h,p-shift))||emissionMeans[h][DNA.indexOf(refs[h].sequence[p-shift])]||[0,0,0,0]);
@@ -64,7 +63,7 @@ export function* marginalSangerSteps(input:SignalPathInput,progress:(s:string)=>
  regionalResponse=initialization.at;
  lengths.push(...initialization.lengths);
  for(let t=0;t<count;t++)for(let i=0;i<flankPositions[t].length;i++)if(Math.floor(flankPositions[t][i]/5)%3===2)for(let b=0;b<4;b++){const y=raw[flankPositions[t][i]][b],prediction=initialization.trainingPredictions[t][4*i+b];heldOutError+=(y-prediction)**2;heldOutVariance+=(y-.25)**2;heldOutRows++;}
- const program:MarginalProgram={upper:[],cost:[],rows:[]},variable=(upper:number,cost=0)=>{const id=program.upper.length;program.upper.push(upper);program.cost.push(cost);return id;},row=(terms:LinearTerm[],lower:number,upper:number)=>program.rows.push({terms:sumTerms([terms]),lower,upper}),states=flowWindows.map(w=>refs.map((_,h)=>w.classes.flatMap(c=>c.reference===h?[{size:c.size,fraction:shares[h],column:variable(shares[h])}]:[]))),drafts:(MarginalTargetState&{qs:number[];signatures:Map<number,number>})[]=[],photons=new Map<number,LinearTerm[][]>(),intensityFloor=new Map<number,number>(),allDepartures:LinearTerm[]=[],allEdges:MarginalEdge[]=[],blockColumns=new Map<number,Set<number>>();
+ const program:MarginalProgram={upper:[],cost:[],rows:[]},variable=(upper:number,cost=0)=>{const id=program.upper.length;program.upper.push(upper);program.cost.push(cost);return id;},row=(terms:LinearTerm[],lower:number,upper:number)=>program.rows.push({terms:sumTerms([terms]),lower,upper}),states=flowWindows.map(w=>refs.map((_,h)=>w.classes.flatMap(c=>c.reference===h?[{size:c.size,fraction:shares[h],column:variable(shares[h])}]:[]))),drafts:MarginalReportTarget[]=[],photons=new Map<number,LinearTerm[][]>(),intensityFloor=new Map<number,number>(),allDepartures:LinearTerm[]=[],allEdges:MarginalEdge[]=[],blockColumns=new Map<number,Set<number>>();
  const uncertainEmission=emissionUncertainty(program,shares,refs.map(r=>r.sequence),emissions,observation.intensity.allocationBounds,blockColumns);
  for(let t=0;t<count;t++)for(let h=0;h<refs.length;h++)row(states[t][h].map(c=>[c.column,1]),shares[h],shares[h]);
  for(let target=0;target<count;target++){
@@ -168,10 +167,31 @@ export function* marginalSangerSteps(input:SignalPathInput,progress:(s:string)=>
  const phaseSeed=states.flatMap(hs=>hs.flatMap(g=>g.map(s=>({column:s.column,value:seed[s.column]}))));
  marginalModelDiagnostics.observe?.({program,refs,shares,targets:drafts,states,noise,phaseSeed,measurements:allMeasurements,spectralPositions:[...spectralMeasurements.values()].flatMap(list=>list.map(m=>m.position)),departures:allDepartures});
  tick('Fitting the shared global sequence-flow model');
- const solver=new MarginalLinearSolver(program,optimizer),substitutionSummaries:NonNullable<SangerAnalysisResult['substitutionSummaries']>=[];let point:number[]=[],budget=0,representativeSelection:NonNullable<SangerAnalysisResult['diagnostics']>['representativeSelection'];
+ const solver=new MarginalLinearSolver(program,optimizer);let point:number[]=[],budget=0,representativeSelection:NonNullable<SangerAnalysisResult['diagnostics']>['representativeSelection'];
  try{
-  progress('Fitting the shared global sequence-flow model · checking zero-departure witness');const zeroPoint=verifiedZeroDeparturePoint(program,phaseSeed,optimizer);progress('Fitting the shared global sequence-flow model · verifying full-model optimum');let fitted:{x:number[];value:number}|undefined=zeroPoint,shadow:number[]=[],planes:{terms:LinearTerm[];upper:number}[]=[],minimumLower:number|undefined=zeroPoint?0:undefined;
-  if(!fitted){const direct=new MarginalLinearSolver({...program,localBlocks:undefined},optimizer);try{direct.setTimeSlice(600);fitted=direct.solveToCompletion();shadow=direct.rowDuals();planes=direct.supportPlanes();minimumLower=direct.objectiveLowerBound();}finally{direct.dispose();}}
+  const large=program.upper.length+program.rows.length>200_000;
+  const zeroDeparture=()=>{
+   progress('Fitting the shared global sequence-flow model · checking zero-departure witness');
+   return verifiedZeroDeparturePoint(program,phaseSeed,optimizer);
+  };
+  let fitted:{x:number[];value:number}|undefined=large?undefined:zeroDeparture();
+  let shadow:number[]=[],planes:{terms:LinearTerm[];upper:number}[]=[],minimumLower:number|undefined=fitted?0:undefined;
+  progress('Fitting the shared global sequence-flow model · verifying full-model optimum');
+  if(!fitted){
+   const direct=new MarginalLinearSolver({...program,localBlocks:undefined},optimizer);
+   try{
+    direct.setTimeSlice(600);
+    fitted=direct.solveToCompletion();shadow=direct.rowDuals();planes=direct.supportPlanes();minimumLower=direct.objectiveLowerBound();
+   }catch(error){
+    // Large zero-face proposals pay a second factorization before reaching
+    // the original solve. Use the certificate from that original solve first
+    // and keep the feasible zero-face proposal as a recovery path.
+    if(!large)throw error;
+    fitted=zeroDeparture();
+    if(!fitted)throw error;
+    shadow=[];planes=[];minimumLower=0;
+   }finally{direct.dispose();}
+  }
   marginalModelDiagnostics.primaryFit?.({point:fitted.x,value:fitted.value,lower:minimumLower,shadow,planes});
   point=fitted.x;for(const draft of drafts)draft.primaryPoint=point;budget=fitted.value+3*noise*Math.sqrt(4*drafts.reduce((n,d)=>n+d.positions.length,0));const budgetRow=program.rows.length;solver.addRow(allDepartures,0,budget);program.immutableRows=true;program.dualHint={shadow,budgetRow,planes};
   tick('Selecting parsimonious sequence-flow representative');const selected=selectMarginalRepresentative(program,point,drafts.flatMap(d=>d.groups.filter(g=>g.size!==0).flatMap(g=>g.mass)),optimizer,{substitutionOpportunities:drafts.reduce((n,d)=>n+d.positions.length,0)/drafts.length,noise,phaseSeed,states,shares,edges:allEdges});point=selected.point;representativeSelection=selected.summary;
@@ -191,54 +211,26 @@ export function* marginalSangerSteps(input:SignalPathInput,progress:(s:string)=>
    maxPositionRmse=Math.max(maxPositionRmse,positionRmse);
    if(positionRmse>.20)discordantPositions++;
   }
-  for(let target=0;target<drafts.length;target++){const draft=drafts[target],internal=new Map(draft.groups.map(g=>[g.id,g]));draft.point=point;tick(pointReport?'Preparing fitted proportions · target '+(target+1):'Bounding length proportions · target '+(target+1));
-   const records:MarginalReportFamily[]=[];
-   const families=[...internal.values()].map(g=>{
-    g.fraction=Math.max(0,evaluate(g.mass,point));
-    const share=shares[g.reference];
-    return {g,share,belowReporting:g.fraction/share<(input.settings.indelThreshold??2)/100};
-   });
-   let batchedThrough=-1;
-   for(const [index,{g,share,belowReporting}] of families.entries()){
-    if(!pointReport)progress('Bounding length proportions · target '+(target+1)+' · '+refs[g.reference].name+' · '+g.size+' bp');
-    if(!pointReport&&batchBounds&&!belowReporting&&index>batchedThrough){
-     const forms:LinearTerm[][]=[];
-     batchedThrough=index;
-     while(batchedThrough<families.length&&forms.length<4){
-      const family=families[batchedThrough++];
-      if(!family.belowReporting)forms.push(family.g.mass);
-     }
-     batchedThrough--;
-     const pending=solver.prefetchBounds(forms);
-     if(pending)yield pending;
-     else batchedThrough=index;
-    }
-    g.fractionRange=pointReport||belowReporting?[0,share]:solver.bounds(g.mass);
-    if(g.fractionRange[1]>=1e-8)records.push({g,share,belowReporting,weak:g.fractionRange[1]<=3*noise||belowReporting,bases:[]});
+  for(const [target,draft] of drafts.entries()){
+   draft.point=point;
+   tick('Preparing fitted proportions · target '+(target+1));
+   for(const group of draft.groups){
+    group.fraction=Math.max(0,evaluate(group.mass,point));
+    const share=shares[group.reference];
+    group.fractionRange=[0,share];
+    if(share>=1e-8)groups.push(fittedMarginalGroup(refs[group.reference],draft,group,share,target));
    }
-   if(!pointReport)tick('Bounding base proportions · target '+(target+1));
-   reportMarginalBases({refs,optimizer},draft,records,groups,target,budget,pointReport,solver,progress,entry=>optimization.push(entry));
-   targets.push(draft);
-  }
-  if(!pointReport){
-   tick('Bounding substitution signal across length groups');
-   for(const target of targets)substitutionSummaries.push(...(yield* boundMarginalSubstitutions(target,refs,shares,optimizer,s=>progress('Bounding substitution signal across length groups · '+s),batchBounds)));
-   tick('Separating supported within-length display profiles');
-   yield* collectWithinLengthDisplays({refs,shares,targets,optimizer,pages:new Map()},groups,input.settings.indelThreshold??2,
-    batchBounds&&solver.hasLargeFlatConicRoute?solver:undefined);
   }
  }finally{solver.dispose();}
- tick(pointReport?'Preparing fitted results':'Preparing length and base-range results');
+ tick('Preparing fitted results');
  const annotations=refs.map((r,h)=>({name:r.name,reference:r.input.sequence,cut:r.input.cut,cuts:r.input.cuts,direction:r.reverse?'reverse' as const:'forward' as const,share:shares[h],components:[],marginalGroups:groups.filter(g=>g.reference===r.name),estimable:true})),first=groups.filter(g=>g.target===1),components=Array.from(new Set(first.map(g=>g.size))).sort((a,b)=>a-b).map(size=>({size,fraction:first.filter(g=>g.size===size).reduce((n,g)=>n+g.fraction*shares[refs.findIndex(r=>r.name===g.reference)],0)})),netZero=components.find(c=>c.size===0)?.fraction||0,wtLower=first.filter(g=>g.size===0).reduce((n,g)=>n+(g.unmodifiedRange?.[0]||0)*shares[refs.findIndex(r=>r.name===g.reference)],0),inFrame=components.filter(c=>c.size!==0&&c.size%3===0).reduce((n,c)=>n+c.fraction,0),outOfFrame=components.filter(c=>c.size%3!==0).reduce((n,c)=>n+c.fraction,0);
  const rmse=Math.sqrt(squaredError/Math.max(1,signalRows)),cvRmse=Math.sqrt(heldOutError/Math.max(1,heldOutRows)),passesChecks=calibration.validationR2>=.8&&cvRmse<=Math.max(.005,3*noise);const aliases=observation.controlCalibration.aliasedReferences;
  annotations.forEach((annotation,h)=>annotation.estimable=passesChecks&&!aliases[h]);
- const warnings=pointReport
-  ? ['Fitted proportions and representative sequences. Global ranges, substitution bounds and same-length profiles have not been calculated. Sequence alternatives are available on request.']
-  : ['Base ranges are coordinate-wise feasible envelopes, not independently selectable haplotypes. Zero net length is not a WT call. Sequence alternatives are calculated only on request.'];
+ const warnings=['Fitted proportions and representative sequences. Select a group to calculate its uncertainty ranges.'];
  refs.forEach((ref,h)=>{
   if(aliases[h])warnings.push(ref.name+': The calibrated WT response matches another reference. Individual control abundance is unresolved.');
  });
  if(discordantPositions)warnings.push(discordantPositions+' fitted positions have high unexplained fluorescence.');
- const result:SangerAnalysisResult={...(pointReport?{marginalReport:'fitted-points' as const}:{substitutionSummaries}),method:'pooled',referenceName:refs.length===1?refs[0].name:'Mixed amplicons',sampleName:input.sample.name,controlName:input.control.name,direction:'forward',cutPosition:Math.min(...refs.flatMap(r=>r.cuts)),alignmentIdentity:0,alignment:[],variants:[],synthetic:!!input.synthetic,plots:[plotTrace(input.control,refs[0].cuts[0]-observation.cr.trim,input.settings.window),plotTrace(input.sample,refs[0].cuts[0]-observation.sr.trim,input.settings.window)],annotations,marginalGroups:groups,exactAlternatives:[],warnings,diagnostics:{representativeSelection,discordantPositions,maxPositionRmse,optimization,referenceSignal:{frame:'control-normalized',robustDelta,controlShares:shares.slice(),fittedShares:shares.map((share,h)=>share*regionalResponse(h,initialization.center)/shares.reduce((sum,share,k)=>sum+share*regionalResponse(k,initialization.center),0)),responseScale:shares.map((_,h)=>regionalResponse(h,initialization.center)),drift:{center:initialization.center,span:initialization.span,parameters:initialization.parameters,trainingOnly:true}},representativeRefit,algorithmVersion:'sanger-marginals-v114-calibrated-yield',signalModel:'measured-control',requestedMaxIndel:input.settings.maxIndel,pipeline:{version:'v114-wt-calibration-uncertainty',observation:'measured-control',thresholdStage:'postprocess'},initialization:{status:'complete',candidates:groups.length},sampleCalibration:calibration,measuredValidation:{scope:'model-supported-spectrum',controlStart:quality.start,controlEnd:quality.end,fitStart:firstMeasured,fitEnd:analysisEnd,qualityAvailable:quality.qualityAvailable,noiseRmse:noise,noiseObservable:'integrated-photon-area',contrastNoiseRmse:Math.sqrt(observation.contrastNoise),predictionLimit:Math.max(.005,3*noise),crossValidatedRmse:cvRmse,crossValidatedR2:heldOutVariance?1-heldOutError/heldOutVariance:1,nullR2:0,meanPredictionGain:0,predictionGainSE:0,unresolvedFraction:0,editingSensitivity:[1-netZero,1-netZero]}},mixture:{components,wt:wtLower,indel:1-netZero,inFrame,outOfFrame,r2:signalVariance?1-squaredError/signalVariance:1,rmse,upstreamError:noise,bases:allMeasurements.length,fitStart:firstMeasured,fitEnd:analysisEnd,converged:true,passesChecks},pooled:{preflight:report,controlR2:calibration.validationR2,sampleTrim:observation.sr.trim,controlTrim:observation.cr.trim,amplicons:refs.map((r,h)=>({name:r.name,share:shares[h],wt:null,indel:null,inFrame:null,outOfFrame:null,components:groups.filter(g=>g.reference===r.name&&g.target===1).map(g=>({size:g.size,fraction:g.fraction}))}))}};
- timings.push({stage,seconds:(performance.now()-last)/1000});result.stageTimings=timings;marginalSessions.set(result,{refs,shares,targets,optimizer,pages:new Map()});return result;
+ const result:SangerAnalysisResult={marginalReport:'fitted-points',method:'pooled',referenceName:refs.length===1?refs[0].name:'Mixed amplicons',sampleName:input.sample.name,controlName:input.control.name,direction:'forward',cutPosition:Math.min(...refs.flatMap(r=>r.cuts)),alignmentIdentity:0,alignment:[],variants:[],synthetic:!!input.synthetic,plots:[plotTrace(input.control,refs[0].cuts[0]-observation.cr.trim,input.settings.window),plotTrace(input.sample,refs[0].cuts[0]-observation.sr.trim,input.settings.window)],annotations,marginalGroups:groups,exactAlternatives:[],warnings,diagnostics:{representativeSelection,discordantPositions,maxPositionRmse,optimization,referenceSignal:{frame:'control-normalized',robustDelta,controlShares:shares.slice(),fittedShares:shares.map((share,h)=>share*regionalResponse(h,initialization.center)/shares.reduce((sum,share,k)=>sum+share*regionalResponse(k,initialization.center),0)),responseScale:shares.map((_,h)=>regionalResponse(h,initialization.center)),drift:{center:initialization.center,span:initialization.span,parameters:initialization.parameters,trainingOnly:true}},representativeRefit,algorithmVersion:'sanger-marginals-v114-calibrated-yield',signalModel:'measured-control',requestedMaxIndel:input.settings.maxIndel,pipeline:{version:'v114-wt-calibration-uncertainty',observation:'measured-control',thresholdStage:'postprocess'},initialization:{status:'complete',candidates:groups.length},sampleCalibration:calibration,measuredValidation:{scope:'model-supported-spectrum',controlStart:quality.start,controlEnd:quality.end,fitStart:firstMeasured,fitEnd:analysisEnd,qualityAvailable:quality.qualityAvailable,noiseRmse:noise,noiseObservable:'integrated-photon-area',contrastNoiseRmse:Math.sqrt(observation.contrastNoise),predictionLimit:Math.max(.005,3*noise),crossValidatedRmse:cvRmse,crossValidatedR2:heldOutVariance?1-heldOutError/heldOutVariance:1,nullR2:0,meanPredictionGain:0,predictionGainSE:0,unresolvedFraction:0,editingSensitivity:[1-netZero,1-netZero]}},mixture:{components,wt:wtLower,indel:1-netZero,inFrame,outOfFrame,r2:signalVariance?1-squaredError/signalVariance:1,rmse,upstreamError:noise,bases:allMeasurements.length,fitStart:firstMeasured,fitEnd:analysisEnd,converged:true,passesChecks},pooled:{preflight:report,controlR2:calibration.validationR2,sampleTrim:observation.sr.trim,controlTrim:observation.cr.trim,amplicons:refs.map((r,h)=>({name:r.name,share:shares[h],wt:null,indel:null,inFrame:null,outOfFrame:null,components:groups.filter(g=>g.reference===r.name&&g.target===1).map(g=>({size:g.size,fraction:g.fraction}))}))}};
+ timings.push({stage,seconds:(performance.now()-last)/1000});result.stageTimings=timings;marginalSessions.set(result,{refs,shares,targets:drafts,optimizer,noise,budget,threshold:input.settings.indelThreshold??2,pages:new Map()});return result;
 }

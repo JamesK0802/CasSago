@@ -14,7 +14,7 @@ export function localBoundCertificates(p:MarginalProgram,anchor:number[],groups:
  const allLocal=new Set(p.localBlocks?.flat()||[]);
  const adjacent=p.upper.map(()=>[]as number[]);
  p.rows.forEach((r,k)=>{for(const[i]of r.terms)adjacent[i].push(k);});
- const equalities=p.rows.flatMap((r,k)=>r.lower===r.upper&&Math.abs(r.lower)<LP_INFINITY&&r.terms.length&&r.terms.every(([i])=>!allLocal.has(i))?[k]:[]).sort((a,b)=>p.rows[a].terms.length-p.rows[b].terms.length),cache=new Map<number,{solver:MarginalLinearSolver;columns:number[];indices:Map<number,number>;rows:number[];fixed:number[];globalRows:MarginalProgram['rows']}|null>(),stats={queries:0,certified:0,outer:0,maximumSlack:0,fallback:0,seconds:0};
+ const equalities=p.rows.flatMap((r,k)=>r.lower===r.upper&&Math.abs(r.lower)<LP_INFINITY&&r.terms.length&&r.terms.every(([i])=>!allLocal.has(i))?[k]:[]).sort((a,b)=>p.rows[a].terms.length-p.rows[b].terms.length),cache=new Map<number,{solver:MarginalLinearSolver;columns:number[];indices:Map<number,number>;rows:number[];fixed:number[];globalRows:MarginalProgram['rows'];sweeps:number[][]}|null>(),stats={queries:0,certified:0,outer:0,maximumSlack:0,fallback:0,seconds:0};
  const geometryColumns=p.localBlocks?p.upper.flatMap((_,i)=>!allLocal.has(i)?[i]:[]):[];
  const geometryMap=new Map(geometryColumns.map((i,j)=>[i,j]));
  // Budget only the optional per-coordinate LP. Large dense support
@@ -70,7 +70,9 @@ export function localBoundCertificates(p:MarginalProgram,anchor:number[],groups:
    // conditional LP infeasible. Include its boxed anchor in the proposal;
    // lift the dual using UNCHANGED original global rows below.
    return{terms,lower:lower<=-LP_INFINITY?-LP_INFINITY:Math.min(lower,proposal-1e-10),upper:upper>=LP_INFINITY?LP_INFINITY:Math.max(upper,proposal+1e-10)};})};
-  return{solver:new MarginalLinearSolver(program,optimizer),columns,indices,rows,fixed,globalRows};
+  const forward=equalities.filter(k=>!p.rows[k].terms.some(([i])=>indices.has(i)));
+  const backward=forward.slice().reverse();
+  return{solver:new MarginalLinearSolver(program,optimizer),columns,indices,rows,fixed,globalRows,sweeps:[backward,forward,backward]};
  }
  function calculate(q:number,terms:LinearTerm[],maximize=false,exact=true){const start=performance.now();stats.queries++;try{let s=cache.get(q);if(s===undefined){
   // Coordinate queries are consecutive. Retaining every native LP (and its
@@ -92,7 +94,7 @@ export function localBoundCertificates(p:MarginalProgram,anchor:number[],groups:
    // Coordinate ascent in ORIGINAL equality multipliers. Signed origin
    // recurrences and phase-flow conservation connect an omitted context to
    // its measured state bounds, without fixing its origin allocation.
-   for(let sweep=0;sweep<3;sweep++)for(const k of (sweep%2?equalities:equalities.slice().reverse())){const r=p.rows[k];if(r.terms.some(([i])=>s!.indices.has(i)))continue;const breaks=r.terms.map(([i,w])=>({at:(coefficients.get(i)||0)/w,weight:Math.abs(w)*p.upper[i]})).sort((a,b)=>a.at-b.at);let derivative=r.lower+r.terms.reduce((n,[i,w])=>n+(w<0?-w*p.upper[i]:0),0),y=0;for(const point of breaks){derivative-=point.weight;if(derivative<=1e-15){y=point.at;break;}}if(!y||!Number.isFinite(y))continue;const gain=y*r.lower+r.terms.reduce((n,[i,w])=>{const c=coefficients.get(i)||0;return n+(Math.min(0,c-y*w)-Math.min(0,c))*p.upper[i];},0);if(gain< -1e-12)continue;result+=y*r.lower;scale+=Math.abs(y*r.lower);for(const[i,w]of r.terms)coefficients.set(i,(coefficients.get(i)||0)-y*w);}
+   for(const sweep of s.sweeps)for(const k of sweep){const r=p.rows[k];const breaks=r.terms.map(([i,w])=>({at:(coefficients.get(i)||0)/w,weight:Math.abs(w)*p.upper[i]})).sort((a,b)=>a.at-b.at);let derivative=r.lower+r.terms.reduce((n,[i,w])=>n+(w<0?-w*p.upper[i]:0),0),y=0;for(const point of breaks){derivative-=point.weight;if(derivative<=1e-15){y=point.at;break;}}if(!y||!Number.isFinite(y))continue;const gain=y*r.lower+r.terms.reduce((n,[i,w])=>{const c=coefficients.get(i)||0;return n+(Math.min(0,c-y*w)-Math.min(0,c))*p.upper[i];},0);if(gain< -1e-12)continue;result+=y*r.lower;scale+=Math.abs(y*r.lower);for(const[i,w]of r.terms)coefficients.set(i,(coefficients.get(i)||0)-y*w);}
    for(const[i,r]of coefficients)if(r<0){const v=r*p.upper[i];result+=v;scale+=Math.abs(v);}return Math.max(projected,result-64*Number.EPSILON*(1+scale));
   };
   // Reuse the original whole-signal departure dual. This retains mandatory
@@ -113,5 +115,5 @@ export function localBoundCertificates(p:MarginalProgram,anchor:number[],groups:
   if(exact)for(let k=0;k<s.rows.length;k++){const r=p.rows[s.rows[k]],v=s.fixed[k]+s.solver.program.rows[k].terms.reduce((n,[i,w])=>n+w*answer.x[i],0);if(v<r.lower-1e-7||v>r.upper+1e-7){stats.fallback++;return;}}
   if(exact)stats.certified++;else{stats.outer++;stats.maximumSlack=Math.max(stats.maximumSlack,gap);}return global;
  }catch{stats.fallback++;return;}finally{stats.seconds+=(performance.now()-start)/1000;}}
- return{geometryCache:geometryBounds?.stats,bound:(q:number,t:LinearTerm[],maximum=false)=>calculate(q,t,maximum,true),outerBound:(q:number,t:LinearTerm[],maximum=false)=>calculate(q,t,maximum,false),stats,dispose(){geometryBounds?.dispose();for(const s of cache.values())s?.solver.dispose();}};
+ return{warmAcrossCoordinates:!!geometryBounds&&useGeometryLp,geometryCache:geometryBounds?.stats,bound:(q:number,t:LinearTerm[],maximum=false)=>calculate(q,t,maximum,true),outerBound:(q:number,t:LinearTerm[],maximum=false)=>calculate(q,t,maximum,false),stats,dispose(){geometryBounds?.dispose();for(const s of cache.values())s?.solver.dispose();}};
 }
