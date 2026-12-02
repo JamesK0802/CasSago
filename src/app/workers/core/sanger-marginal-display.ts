@@ -97,6 +97,23 @@ export function* withinLengthDisplay(session:MarginalSession,target:MarginalTarg
   if(quick){
    const candidates=rows.filter((p,i)=>!p.mixed&&!zeroAtParent(p.terms)&&!zero.possible(i));
    if(!candidates.length)return;
+   // With one remaining candidate the residual is already known. On a
+   // large batched model, overlap its endpoints with the split test when
+   // the fitted allocation is concentrated on that candidate.
+   const primary=candidates[0];
+   if(candidates.length===1&&target.program.upper.length>=100_000&&session.optimizer.conic?.linearBatch&&sum(primary.terms,x)>=.9*g.fraction){
+    const rest=rows.filter(p=>p!==primary),terms=rest.flatMap(p=>p.terms);
+    if(!terms.length)return;
+    const zeroResidual=zeroAtParent(terms);
+    const directions:Direction[]=[{terms:primary.terms,maximize:false},{terms:primary.terms,maximize:true}];
+    if(!zeroResidual)directions.push({terms,maximize:false});
+    directions.push({terms,maximize:true});
+    const values=yield request(directions),lower=Math.max(0,values[0]-EPS),residualUpper=Math.max(0,values.at(-1)!+EPS);
+    if(lower<=EPS||residualUpper<=EPS)return;
+    primary.range=[lower,Math.max(0,values[1]+EPS)];
+    const residual=mixturePart(rest,terms,[zeroResidual?0:Math.max(0,values[2]-EPS),residualUpper]);
+    return [component(primary,0),component(residual,1)];
+   }
    const minima=yield request(candidates.map(p=>({terms:p.terms,maximize:false})));
    candidates.forEach((p,i)=>{const lo=Math.max(0,minima[i]-EPS);if(lo>EPS){p.range=[lo,0];supported.push(p);}});
   }else{
@@ -118,14 +135,16 @@ export function* withinLengthDisplay(session:MarginalSession,target:MarginalTarg
    supported.forEach((p,i)=>p.range![1]=Math.max(0,values[i]+EPS));
    if(residual.length)residualRange=[residualZero?0:Math.max(0,values[supported.length]-EPS),Math.max(0,values.at(-1)!+EPS)];
   }else if(residual.length)residualRange=yield* range(residual);
-  if(residualRange[1]>EPS){
-   const best=uncertain.reduce((a,b)=>sum(a.terms,x)>sum(b.terms,x)?a:b);
-   supported.push({terms:residual,atoms:uncertain.flatMap(p=>p.atoms),events:best.events,mixed:true,range:residualRange});
-  }
+  if(residualRange[1]>EPS)supported.push(mixturePart(uncertain,residual,residualRange));
   if(supported.length<2)return;
   return supported.map((p,i)=>component(p,i));
  }finally{zero.dispose();}
  }finally{solver?.dispose();}
+
+ function mixturePart(uncertain:Part[],terms:LinearTerm[],range:[number,number]):Part{
+  const best=uncertain.reduce((a,b)=>sum(a.terms,x)>sum(b.terms,x)?a:b);
+  return{terms,atoms:uncertain.flatMap(p=>p.atoms),events:best.events,mixed:true,range};
+ }
 
  function component(p:Part,i:number,markerOnly=false,qMarker=0,bMarker=0):SangerMarginalDisplayComponent{
   const mass=sum(p.terms,x),range=p.range!,fhi=display.fractionRange[1],lo=range[0]/share,hi=range[1]/share;

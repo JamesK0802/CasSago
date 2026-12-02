@@ -13,8 +13,9 @@
   ],
   "files": {
     "clarabel.mjs": "a8c30b2668bdfd8d95ef14edcc78626d7e0f6cdcb45aadddc139fbde89f6be1f",
-    "clarabel_wasm_bg.wasm": "12e9d2d60198ae3c27296ed250a2f755337639ee028f0f0c323bd5ba337ec67e",
+    "clarabel_wasm_bg.wasm": "6793035311814fdf2954c8a0eab0e28911735b5908dedbd5014376706ccda7b5",
     "LICENSE.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
   },
-  "runtimeGlueChange": "Allow the analysis worker to release the linear memory after a request and lazily instantiate the same compiled module on the next solve."
+  "runtimeGlueChange": "Allow the analysis worker to release the linear memory after a request and lazily instantiate the same compiled module on the next solve.",
+  "releaseOptLevel": 3
 }

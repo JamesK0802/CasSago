@@ -15,6 +15,6 @@ cp pkg/clarabel_wasm.js ../../public/vendor/clarabel-faer-0.11.1/clarabel.mjs
 cp pkg/clarabel_wasm_bg.wasm ../../public/vendor/clarabel-faer-0.11.1/
 ```
 
-Cargo.lock pins all dependencies. The public vendor directory records artifact SHA-256 hashes and dependency licenses. Preserve the original cvxjs Apache license and dependency notices when rebuilding. The older vendor directory remains for archived regression tests.
+Cargo.lock pins all dependencies. The release profile uses optimization level 3. The public vendor directory records artifact SHA-256 hashes and dependency licenses. Preserve the original cvxjs Apache license and dependency notices when rebuilding. The older vendor directory remains for archived regression tests.
 
 Node or native development benchmarks are not browser UI timings. Performance and numerical certification must be checked independently in the browser.
