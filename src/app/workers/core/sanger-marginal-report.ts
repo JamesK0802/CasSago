@@ -8,13 +8,13 @@ import {withinLengthDisplay} from './sanger-marginal-display';
  * When their geometry matches, the existing flat solver can batch them.
  * Expanded insertion transports keep their own geometry and serial solver. */
 export function* collectWithinLengthDisplays(
- session:MarginalSession,groups:SangerMarginalGroup[],threshold:number,shared?:MarginalLinearSolver,strict=false,witnesses:number[][]=[],checkpoint?:CertificationCheckpoint,
+ session:MarginalSession,groups:SangerMarginalGroup[],shared?:MarginalLinearSolver,strict=false,witnesses:number[][]=[],checkpoint?:CertificationCheckpoint,
 ):Generator<Promise<void>,void>{
  const displayById=new Map(groups.map(group=>[group.id,group]));
  function* reports(){
   for(const target of session.targets)for(const group of target.groups){
    const display=displayById.get(group.id);
-   if(display&&display.fraction>=threshold/100)yield {display,steps:withinLengthDisplay(session,target,group,display,strict,witnesses)};
+   if(display&&display.fraction>=session.threshold/100)yield {display,steps:withinLengthDisplay(session,target,group,display,strict,witnesses)};
   }
  }
  if(!shared){

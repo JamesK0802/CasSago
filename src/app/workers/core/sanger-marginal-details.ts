@@ -111,7 +111,7 @@ export function* certifyMarginalGroup(
   if(!parent)throw Error('The selected family has no reportable mass.');
   group={...parent};
   progress('Separating supported within-length display profiles');
-  yield* collectWithinLengthDisplays(session,[group],session.threshold,parallel||batch&&solver.hasLargeFlatConicRoute?solver:undefined,true,witnesses,checkpoint);
+  yield* collectWithinLengthDisplays(session,[group],parallel||batch&&solver.hasLargeFlatConicRoute?solver:undefined,true,witnesses,checkpoint);
  }finally{coordinateBounds?.dispose();solver.dispose();}
  let summaries=substitutionDetails.get(session);
  if(!summaries){summaries=new Map();substitutionDetails.set(session,summaries);}
@@ -157,7 +157,7 @@ export function* certifyMarginalReport(
   tick('Bounding substitution signal across length groups');
   for(const draft of targets)substitutionSummaries.push(...(yield* boundMarginalSubstitutions(draft,refs,shares,optimizer,s=>progress('Bounding substitution signal across length groups · '+s),batch,undefined,undefined,checkpoint)));
   tick('Separating supported within-length display profiles');
-  yield* collectWithinLengthDisplays(session,groups,session.threshold,batch&&solver.hasLargeFlatConicRoute?solver:undefined,false,undefined,checkpoint);
+  yield* collectWithinLengthDisplays(session,groups,batch&&solver.hasLargeFlatConicRoute?solver:undefined,false,undefined,checkpoint);
  }finally{solver.dispose();}
  tick('Preparing length and base-range results');
  const annotations=fitted.annotations?.map(a=>({...a,marginalGroups:groups.filter(g=>g.reference===a.name)}));
