@@ -95,6 +95,8 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  readonly bases=TRACE_BASES;readonly colours:Record<string,string>={A:'#00996d',C:'#187bbb',G:'#344454',T:'#de6259'};
  marginalPages:Record<string,import('../../models/sanger-analysis').SangerMarginalPage>={};marginalBusy:string|null=null;marginalError='';private marginalWorker:Worker|null=null;private marginalRequest=0;
  private continueAlternatives=true;
+ private marginalAction:'marginal-detail'|'marginal-report'|'marginal-alternatives'|null=null;
+ private marginalCancelling=false;
  private queuedDetail:string|null=null;
  marginalDetailStage='';
  get canCertifyMarginals(){return !!this.marginalWorker&&!!this.result?.marginalReport;}
@@ -107,7 +109,12 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  }
  requestMarginalDetail(groupId:string){
   if(!this.canCertifyMarginals||this.result?.marginalGroups?.find(g=>g.id===groupId)?.status!=='incomplete')return;
-  if(this.marginalBusy||this.marginalTruthBusy){if(this.marginalBusy!==groupId)this.queuedDetail=groupId;return;}
+  if(this.marginalBusy||this.marginalTruthBusy){
+   if(this.marginalAction==='marginal-detail'&&this.marginalBusy===groupId&&!this.marginalCancelling)return;
+   this.queuedDetail=groupId;
+   if(this.marginalAction==='marginal-detail')this.cancelActiveCertification();
+   return;
+  }
   this.sendMarginal('marginal-detail',groupId);
  }
  requestCertifiedBenchmark(){
@@ -116,9 +123,34 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  requestCertifiedExport(){
   if(this.canCertifyMarginals&&!this.marginalBusy&&!this.marginalTruthBusy)this.sendMarginal('marginal-report','report');
  }
- private sendMarginal(action:string,groupId:string,extra:object={}){
-  this.marginalBusy=groupId;this.marginalError='';this.marginalDetailStage='Calculating certified detail';
-  this.marginalWorker?.postMessage({action,groupId,...extra,requestId:++this.marginalRequest});
+ get canCancelCertification(){
+  return !this.marginalCancelling&&(this.marginalAction==='marginal-detail'||this.marginalAction==='marginal-report');
+ }
+ cancelMarginalDetail(groupId?:string){
+  if(!groupId||this.queuedDetail===groupId)this.queuedDetail=null;
+  if(!groupId||this.marginalAction==='marginal-detail'&&this.marginalBusy===groupId)this.cancelActiveCertification();
+ }
+ private cancelActiveCertification(){
+  if(!this.canCancelCertification)return;
+  this.marginalCancelling=true;
+  this.marginalDetailStage='Cancelling certification';
+  this.postMarginal({action:'cancel-marginal',requestId:this.marginalRequest});
+ }
+ private sendMarginal(action:NonNullable<SangerAnalysisPanelComponent['marginalAction']>,groupId:string,extra:object={}){
+  this.marginalAction=action;
+  this.marginalBusy=groupId;
+  this.marginalError='';
+  this.marginalDetailStage=action==='marginal-report'?'Certifying full report':'Calculating certified detail';
+  this.postMarginal({action,groupId,...extra,requestId:++this.marginalRequest});
+ }
+ private postMarginal(message:object){
+  try{this.marginalWorker?.postMessage(message);}
+  catch{this.endMarginalSession();}
+ }
+ private endMarginalSession(){
+  this.clearMarginalSession();
+  this.marginalError='The analysis session ended. Analyze the original traces to calculate more detail.';
+  this.changeDetector.markForCheck();
  }
  private runQueuedDetail(){
   if(this.marginalBusy||this.marginalTruthBusy||!this.queuedDetail)return;
@@ -129,7 +161,7 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  marginalTruthRetrieval:import('../../models/sanger-analysis').SangerTruthRetrieval|null=null;marginalTruthBusy=false;marginalTruthError='';private retrievalRequest=0;private retrievalSource:SangerAnalysisResult|null=null;private retrievalTruth:BenchmarkTruth|null=null;
  private requestTruthRetrieval(){
   if(this.marginalBusy||!this.result?.marginalGroups||!this.benchmarkTruth)return;if(this.retrievalSource===this.result&&this.retrievalTruth===this.benchmarkTruth)return;this.retrievalSource=this.result;this.retrievalTruth=this.benchmarkTruth;this.marginalTruthRetrieval=null;this.marginalTruthError='';
-  if(!this.marginalWorker){this.marginalTruthError='Analyze the original traces to verify GT group retrieval.';return;}this.marginalTruthBusy=true;this.marginalWorker.postMessage({action:'marginal-truth',annotations:sangerTruthResult(this.result,this.benchmarkTruth).annotations,requestId:++this.retrievalRequest});
+  if(!this.marginalWorker){this.marginalTruthError='Analyze the original traces to verify GT group retrieval.';return;}this.marginalTruthBusy=true;this.postMarginal({action:'marginal-truth',annotations:sangerTruthResult(this.result,this.benchmarkTruth).annotations,requestId:++this.retrievalRequest});
  }
  private retainMarginalWorker(worker:Worker){
   this.marginalWorker=worker;this.worker=null;
@@ -140,40 +172,52 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
     if(data.type==='marginal-truth'){this.marginalTruthRetrieval=data.retrieval;this.marginalTruthBusy=false;}
     else if(data.type==='marginal-truth-error'){this.marginalTruthError=data.message;this.marginalTruthBusy=false;}
    }else{
-    if(data.requestId!==this.marginalRequest)return;
-    if(data.type==='marginal-progress')this.marginalDetailStage=data.stage;
-    else{
-     const requested=this.marginalBusy;
-     this.marginalBusy=null;
-     if(data.type==='marginal-detail'&&this.result){
+    if(data.requestId!==this.marginalRequest||!this.marginalAction)return;
+    if(data.type==='marginal-progress'){
+     if(!this.marginalCancelling)this.marginalDetailStage=data.stage;
+     this.changeDetector.markForCheck();
+     return;
+    }
+    const action=this.marginalAction,requested=this.marginalBusy,cancelling=this.marginalCancelling;
+    if(data.type!==action&&data.type!=='error'&&data.type!=='marginal-cancelled')return;
+    this.marginalAction=null;
+    this.marginalBusy=null;
+    this.marginalCancelling=false;
+    this.marginalDetailStage='';
+    try{
+     if(!cancelling&&data.type==='marginal-detail'&&this.result){
+      if(data.detail.group.id!==requested)throw Error('The certified detail does not match the requested group.');
       const previous=this.result;
       this.result=applyMarginalGroupDetail(previous,data.detail);
       if(this.assessmentResult===previous)this.assessmentResult=this.result;
       if(this.retrievalSource===previous)this.retrievalSource=this.result;
       if(this.originalResult===previous)this.originalResult=this.result;
-     }else if(data.type==='marginal-report'){
+     }else if(!cancelling&&data.type==='marginal-report'){
+      if(data.result.marginalReport||!data.result.marginalGroups)throw Error('The full report could not be certified.');
       if(requested==='benchmark')this.checkBenchmark(data.result);
       else this.exportJson(data.result);
-     }
-     else if(data.type==='marginal-alternatives'){
+     }else if(data.type==='marginal-alternatives'){
       const page=data.page;
+      if(page.groupId!==requested)throw Error('The alternatives do not match the requested group.');
       this.marginalPages={...this.marginalPages,[page.groupId]:page};
       if(this.continueAlternatives&&!this.queuedDetail&&!page.complete&&!page.exhausted&&page.message?.startsWith('Search is incomplete'))this.requestMarginal({groupId:page.groupId,cursor:page.cursor});
-     }else if(data.type==='error')this.marginalError=data.message;
-    }
+     }else if(!cancelling&&data.type==='error')this.marginalError=data.message;
+    }catch(error){this.marginalError=error instanceof Error?error.message:String(error);}
    }
    this.runQueuedDetail();
    if(!this.marginalBusy&&this.assessmentResult===this.result&&this.benchmarkEnabled)this.requestTruthRetrieval();
    this.changeDetector.markForCheck();
   };
-  worker.onerror=()=>{
-   if(this.marginalWorker!==worker)return;
-   this.clearMarginalSession();
-   this.marginalError='The analysis session ended. Analyze the original traces to calculate more detail.';
-   this.changeDetector.markForCheck();
+  worker.onerror=worker.onmessageerror=()=>{
+   if(this.marginalWorker===worker)this.endMarginalSession();
   };
  }
- private clearMarginalSession(){this.queuedDetail=null;this.marginalDetailStage='';this.marginalTruthRetrieval=null;this.marginalTruthBusy=false;this.marginalTruthError='';this.retrievalSource=null;this.retrievalTruth=null;this.retrievalRequest++;this.marginalWorker?.terminate();this.marginalWorker=null;this.marginalPages={};this.marginalBusy=null;this.marginalError='';this.marginalRequest++;}
+ private clearMarginalSession(){
+  this.queuedDetail=null;this.marginalDetailStage='';this.marginalTruthRetrieval=null;
+  this.marginalTruthBusy=false;this.marginalTruthError='';this.retrievalSource=null;this.retrievalTruth=null;
+  this.retrievalRequest++;this.marginalWorker?.terminate();this.marginalWorker=null;this.marginalPages={};
+  this.marginalBusy=null;this.marginalAction=null;this.marginalCancelling=false;this.marginalError='';this.marginalRequest++;
+ }
  private worker:Worker|null=null;private reads:Record<TraceRole,number>={sample:0,control:0,oppositeSample:0,oppositeControl:0};private generation=0;
  private submitted:{references:AutomaticSangerInput['references'];primer:string;maxDeletion:number;maxInsertion:number;indelThreshold?:number;groupRecovery:boolean;sample:string;control:string;opposite?:{primer:string;sample:string;control:string}}|null=null;
  private plotResult:SangerAnalysisResult|null=null;private plotIndex=-1;private plotWindow=-1;private plots:SangerAnalysisResult['plots']=[];
@@ -217,7 +261,7 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
   const additionalReads=this.oppositeEnabled?[{primer:this.oppositePrimer,sample:this.oppositeSample!,control:this.oppositeControl!}]:undefined;
   const payload:AutomaticSangerInput={groupRecovery:true,references,primer:this.primer,sample:this.sample,control:this.control,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,indelThreshold:this.indelThreshold,additionalReads,synthetic:this.synthetic};
   this.clearMarginalSession();this.submitted={groupRecovery:true,references:references.map(r=>({...r})),primer:this.primer,maxDeletion:this.maxDeletion,maxInsertion:this.maxInsertion,indelThreshold:this.indelThreshold,sample:this.sample.name,control:this.control.name,...(this.oppositeEnabled?{opposite:{primer:this.oppositePrimer,sample:this.oppositeSample!.name,control:this.oppositeControl!.name}}:{})};this.result=null;this.busy=true;this.stageHistory=[];this.stage='Registering chromatograms';this.startedAt=Date.now();this.elapsedSeconds=0;this.progressPercent=0;this.progressTarget=0;this.updateProgress(this.stage);this.progressTicker=setInterval(()=>{this.elapsedSeconds=Math.floor((Date.now()-this.startedAt)/1000);this.progressPercent=smoothSangerProgress(this.progressPercent,this.progressTarget);this.changeDetector.markForCheck();},250);if(this.signalWorkspace)this.signalWorkspace.nativeElement.scrollIntoView({behavior:typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});const worker=new Worker(new URL('../../workers/sanger-analysis.worker',import.meta.url),{type:'module'});this.worker=worker;
-  worker.onmessage=({data})=>{if(this.worker!==worker)return;if(data.type==='progress'){this.stage=data.stage;this.updateProgress(this.stage);if(this.stageHistory.at(-1)!==data.stage)this.stageHistory=[...this.stageHistory,data.stage].slice(-40);}else if(data.type==='result'){this.result=data.result;this.selectedAmplicon=0;this.selectedTargetIndex=0;this.plotResult=null;this.progressPercent=100;if(this.result?.marginalGroups)this.retainMarginalWorker(worker);this.stop();this.resultReady.emit();this.checkBenchmark();}else if(data.type==='error'||data.type==='blocked'){this.error=data.message||data.report?.reason||'Analysis failed.';this.stop();}this.changeDetector.markForCheck();};worker.onerror=()=>{if(this.worker===worker){this.error='Analysis worker failed. Review the input files.';this.stop();this.changeDetector.markForCheck();}};worker.postMessage({action:'automatic',...payload});
+  worker.onmessage=({data})=>{if(this.worker!==worker)return;if(data.type==='progress'){this.stage=data.stage;this.updateProgress(this.stage);if(this.stageHistory.at(-1)!==data.stage)this.stageHistory=[...this.stageHistory,data.stage].slice(-40);}else if(data.type==='result'){this.result=data.result;this.selectedAmplicon=0;this.selectedTargetIndex=0;this.plotResult=null;this.progressPercent=100;if(this.result?.marginalGroups)this.retainMarginalWorker(worker);this.stop();this.resultReady.emit();this.checkBenchmark();}else if(data.type==='error'||data.type==='blocked'){this.error=data.message||data.report?.reason||'Analysis failed.';this.stop();}this.changeDetector.markForCheck();};worker.onerror=worker.onmessageerror=()=>{if(this.worker===worker){this.error='Analysis worker failed. Review the input files.';this.stop();this.changeDetector.markForCheck();}};worker.postMessage({action:'automatic',...payload});
  }catch(e){this.error=e instanceof Error?e.message:String(e);this.stop();}}
  private checkBenchmark(certified?:SangerAnalysisResult){
   // This worker is created only AFTER inference has returned. Truth and original
@@ -228,7 +272,7 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
    if(this.result===result&&this.benchmarkTruth===truth){this.benchmarkAssessment=data.assessment;this.assessmentResult=result;this.acceptedReferences=[...new Set<string>([...data.assessment.certificates.map((c:any)=>c.reference),...(data.assessment.nativeCertificate?.references||[])])];}
    this.stop();this.requestTruthRetrieval();
   }else if(data.type==='error'){this.notice='Analysis completed; benchmark equivalence could not be certified.';this.stop();}this.changeDetector.markForCheck();};
-  worker.onerror=()=>{if(this.worker===worker){this.notice='Analysis completed; benchmark comparison failed.';this.stop();this.changeDetector.markForCheck();}};
+  worker.onerror=worker.onmessageerror=()=>{if(this.worker===worker){this.notice='Analysis completed; benchmark comparison failed.';this.stop();this.changeDetector.markForCheck();}};
   worker.postMessage({action:'benchmark',result:certified||result,truth,references:this.submitted.references.map(r=>({...r,cuts:r.cuts||[r.cut]})),threshold:this.indelThreshold,controlBytes:this.rawFiles.control,sampleBytes:this.rawFiles.sample});
  }
  private stop(){if(this.progressTicker){clearInterval(this.progressTicker);this.progressTicker=null;}this.worker?.terminate();this.worker=null;this.busy=false;}
@@ -241,8 +285,12 @@ export class SangerAnalysisPanelComponent implements OnDestroy {
  removeInputTarget(row:ReferenceRow,index:number){if(this.inputTargets(row).length>1)row.uiTargets!.splice(index,1);this.syncInputTargets(row);}
  newAnalysis(){if(this.busy||this.loading)return;this.advancedOpen=false;this.cancel();this.changed();this.selectedAmplicon=0;this.selectedTargetIndex=0;this.gtComparisonVisible=true;this.stageHistory=[];this.elapsedSeconds=0;this.progressPercent=0;}
  chooseExactRepresentative(event:{reference:string;option:number}){if(this.busy||!this.result||!this.curated)return;this.excludedGroups=this.excludedGroups.filter(key=>{try{return JSON.parse(key)[0]!==event.reference;}catch{return false;}});this.result=selectExactRepresentative(this.result,event.reference,event.option);this.plotResult=null;this.benchmarkCache=undefined;this.benchmarkAssessment=null;this.assessmentResult=null;this.checkBenchmark();this.changeDetector.markForCheck();}
- selectResultReference(index:number){this.selectedAmplicon=index;this.selectedTargetIndex=0;this.plotResult=null;}
- selectResultTarget(index:number){this.selectedTargetIndex=index;this.plotResult=null;}
+ private leaveDetailScope(){
+  this.queuedDetail=null;
+  if(this.marginalAction==='marginal-detail')this.cancelActiveCertification();
+ }
+ selectResultReference(index:number){if(index!==this.selectedAmplicon||this.selectedTargetIndex!==0)this.leaveDetailScope();this.selectedAmplicon=index;this.selectedTargetIndex=0;this.plotResult=null;}
+ selectResultTarget(index:number){if(index!==this.selectedTargetIndex)this.leaveDetailScope();this.selectedTargetIndex=index;this.plotResult=null;}
  get selectedReferenceSummary(){return this.resultSummary.filter(row=>row.index===this.selectedAmplicon);}
  get currentTargetLabel(){return this.selectedReferenceSummary.find(row=>row.targetIndex===this.selectedTargetIndex)?.target||'Target 1';}
  private referenceSource:SangerAnalysisResult|null|undefined;private referenceRows:{name:string;share:number}[]=[];

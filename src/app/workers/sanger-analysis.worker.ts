@@ -14,6 +14,7 @@ let optimizer:Promise<any>|undefined;
 let releaseConicMemory:(()=>void)|undefined;
 type BoundWorker={worker:Worker;loaded:boolean};
 let keepBoundWorkers=false;
+let certification:{requestId:number;controller:AbortController}|undefined;
 let preparedBounds:{starts:ConicBatchModel['starts'];settings:string;lanes:BoundWorker[]}|undefined;
 
 function closePreparedBounds(){
@@ -32,16 +33,22 @@ const parallelBounds=(workerLimit:number):ConicBatch=>async(model,costs,settings
    const worker=new Worker(new URL('sanger-conic-bound.worker.mjs',self.location.href),{type:'module'});
    workers.push({worker,loaded:false});
   }
-  const results=await Promise.all(workers.slice(0,laneCount).map((lane,index)=>new Promise<unknown[]>((resolve,reject)=>{
+  const signal=certification?.controller.signal;
+  const results=await Promise.all(workers.slice(0,laneCount).map((lane,index)=>{
    const {worker}=lane,laneCosts=costs.filter((_,i)=>i%laneCount===index);
-   worker.onmessage=({data})=>{
-    if(Array.isArray(data)){lane.loaded=true;resolve(data);}
-    else reject(Error('Conic batch failed.'));
-   };
-   worker.onerror=reject;
-   worker.onmessageerror=reject;
-   worker.postMessage({model:lane.loaded?undefined:model,costs:laneCosts,settings,retain});
-  })));
+   let abort:()=>void;
+   return new Promise<unknown[]>((resolve,reject)=>{
+    abort=()=>{worker.terminate();reject(signal?.reason);};
+    signal?.addEventListener('abort',abort,{once:true});
+    worker.onmessage=({data})=>{
+     if(Array.isArray(data)){lane.loaded=true;resolve(data);}
+     else reject(Error('Conic batch failed.'));
+    };
+    worker.onerror=reject;
+    worker.onmessageerror=reject;
+    worker.postMessage({model:lane.loaded?undefined:model,costs:laneCosts,settings,retain});
+   }).finally(()=>signal?.removeEventListener('abort',abort));
+  }));
   return costs.map((_,index)=>results[index%laneCount][Math.floor(index/laneCount)]);
  }catch(error){
   closePreparedBounds();
@@ -73,9 +80,21 @@ const localOptimizer=()=>optimizer??=import(/* @vite-ignore */new URL('vendor/hi
  }catch{/* The established verified kernel remains available. */}
  return engine;
 });
-async function complete<T>(steps:Generator<Promise<void>,T>):Promise<T>{
+function certificationCheckpoint(){
+ let next=performance.now()+40;
+ return ()=>{
+  if(performance.now()<next)return;
+  return new Promise<void>(resolve=>setTimeout(()=>{
+   next=performance.now()+40;
+   resolve();
+  },0));
+ };
+}
+async function complete<T>(steps:Generator<Promise<void>,T>,signal:AbortSignal):Promise<T>{
  try{
-  for(let step=steps.next();;step=steps.next()){
+  for(;;){
+   signal.throwIfAborted();
+   const step=steps.next();
    if(step.done)return step.value;
    await step.value;
   }
@@ -83,6 +102,10 @@ async function complete<T>(steps:Generator<Promise<void>,T>):Promise<T>{
 }
 let active=false;
 addEventListener('message',async({data})=>{
+ if(data.action==='cancel-marginal'){
+  if(certification?.requestId===data.requestId)certification?.controller.abort();
+  return;
+ }
  const errorType=data.action==='marginal-truth'?'marginal-truth-error':'error';
  if(active){postMessage({type:errorType,requestId:data.requestId,message:'Wait for the active Sanger request to finish.'});return;}
  active=true;
@@ -90,13 +113,16 @@ addEventListener('message',async({data})=>{
  try{
   if(data.action==='marginal-detail'||data.action==='marginal-report'){
    if(!lastResult)throw Error('Analyze the original traces before requesting certified ranges.');
+   const controller=new AbortController();
+   certification={requestId:data.requestId,controller};
+   const checkpoint=certificationCheckpoint();
    const progress=(stage:string)=>postMessage({type:'marginal-progress',requestId:data.requestId,stage});
    if(data.action==='marginal-detail'){
-    const detail=await complete(certifyMarginalGroup(lastResult,data.groupId,progress,true));
+    const detail=await complete(certifyMarginalGroup(lastResult,data.groupId,progress,true,checkpoint),controller.signal);
     Object.assign(lastResult,applyMarginalGroupDetail(lastResult,detail));
     postMessage({type:data.action,detail,requestId:data.requestId});
    }else{
-    const result=await complete(certifyMarginalReport(lastResult,progress,true));
+    const result=await complete(certifyMarginalReport(lastResult,progress,true,checkpoint),controller.signal);
     postMessage({type:data.action,result,requestId:data.requestId});
    }
    return;
@@ -121,6 +147,11 @@ addEventListener('message',async({data})=>{
   lastResult=undefined;
   const result=fitAutomaticSanger(data,(stage:string)=>postMessage({type:'progress',stage}),solver);
   lastResult=result;postMessage({type:'result',result});
- }catch(error){postMessage({type:errorType,requestId:data.requestId,message:error instanceof Error?error.message:String(error)});}
- finally{try{closePreparedBounds();releaseConicMemory?.();}finally{keepBoundWorkers=false;active=false;}}
+ }catch(error){
+  if(certification?.controller.signal.aborted)postMessage({type:'marginal-cancelled',requestId:data.requestId});
+  else postMessage({type:errorType,requestId:data.requestId,message:error instanceof Error?error.message:String(error)});
+ }finally{
+  try{closePreparedBounds();releaseConicMemory?.();}
+  finally{certification=undefined;keepBoundWorkers=false;active=false;}
+ }
 });

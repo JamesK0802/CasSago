@@ -90,3 +90,107 @@ it('ignores the saved analysis mode and requests a selected group from the fitte
  panel.ngOnDestroy();
  expect(w[0].terminate).toHaveBeenCalledOnce();
 });
+
+const marginalGroups=[
+ {id:'marginal:0:0:-1',reference:'A',target:1,status:'incomplete',fraction:.4},
+ {id:'marginal:0:0:0',reference:'A',target:1,status:'incomplete',fraction:.5},
+ {id:'marginal:0:0:1',reference:'A',target:1,status:'incomplete',fraction:.1},
+];
+function fittedSession(){
+ const list=workers(),panel=create();
+ panel.loadDemo();
+ panel.run();
+ const worker=list[0],result={marginalReport:'fitted-points',marginalGroups,plots:[]};
+ const reply=(data:object)=>worker.onmessage({data});
+ reply({type:'result',result});
+ return {list,panel,worker,result,reply,sent:()=>worker.postMessage.mock.calls.at(-1)![0]};
+}
+
+it('cancels the obsolete group and runs only the latest queued detail on the retained fit',()=>{
+ const {panel,worker,reply,sent}=fittedSession();
+ const [first,second,third]=marginalGroups;
+ panel.requestMarginalDetail(first.id);
+ const original=sent();
+ panel.requestMarginalDetail(second.id);
+ expect(sent()).toEqual({action:'cancel-marginal',requestId:original.requestId});
+ panel.requestMarginalDetail(third.id);
+ expect(worker.postMessage.mock.calls.filter(([x]:any[])=>x.action==='cancel-marginal')).toHaveLength(1);
+ reply({type:'marginal-progress',requestId:original.requestId,stage:'Old progress'});
+ expect(panel.marginalDetailStage).toBe('Cancelling certification');
+ // Results that raced with cancellation are acknowledged without applying them.
+ reply({type:'marginal-detail',requestId:original.requestId,detail:{group:{...first,status:'bounded'}}});
+ expect(panel.result?.marginalGroups?.[0].status).toBe('incomplete');
+ const latest=sent();
+ expect(latest).toMatchObject({action:'marginal-detail',groupId:third.id});
+ reply({type:'marginal-cancelled',requestId:original.requestId});
+ expect(panel.marginalBusy).toBe(third.id);
+ reply({type:'error',requestId:latest.requestId,message:'Endpoint failed'});
+ expect(panel.marginalError).toBe('Endpoint failed');
+ expect(panel.marginalBusy).toBeNull();
+ panel.requestMarginalDetail(third.id);
+ expect(sent()).toMatchObject({action:'marginal-detail',groupId:third.id});
+ expect(sent().requestId).toBeGreaterThan(latest.requestId);
+ expect(worker.terminate).not.toHaveBeenCalled();
+ panel.ngOnDestroy();
+});
+
+it('drops a closed queued group and abandons detail requests when switching target',()=>{
+ const {panel,worker,reply,sent}=fittedSession();
+ panel.requestMarginalDetail(marginalGroups[0].id);
+ const original=sent();
+ panel.requestMarginalDetail(marginalGroups[1].id);
+ panel.cancelMarginalDetail(marginalGroups[1].id);
+ reply({type:'marginal-cancelled',requestId:original.requestId});
+ expect(panel.marginalBusy).toBeNull();
+ expect(worker.postMessage).toHaveBeenCalledTimes(3);
+ panel.requestMarginalDetail(marginalGroups[0].id);
+ const detail=sent();
+ panel.selectResultTarget(1);
+ expect(sent()).toEqual({action:'cancel-marginal',requestId:detail.requestId});
+ reply({type:'marginal-cancelled',requestId:detail.requestId});
+ expect(panel.marginalBusy).toBeNull();
+ panel.ngOnDestroy();
+});
+
+it('downloads the full certified JSON once after cancel and retry, retaining the displayed fit',()=>{
+ const {panel,worker,result,reply,sent}=fittedSession();
+ const download=vi.spyOn(panel as any,'download').mockImplementation(()=>{});
+ panel.requestCertifiedExport();
+ const cancelled=sent();
+ panel.cancelMarginalDetail();
+ expect(sent()).toEqual({action:'cancel-marginal',requestId:cancelled.requestId});
+ reply({type:'marginal-report',requestId:cancelled.requestId,result:{marginalGroups}});
+ expect(download).not.toHaveBeenCalled();
+ panel.requestCertifiedExport();
+ const fitted=sent();
+ reply({type:'marginal-report',requestId:fitted.requestId,result});
+ expect(panel.marginalError).toMatch(/could not be certified/);
+ expect(download).not.toHaveBeenCalled();
+ panel.requestCertifiedExport();
+ const retried=sent();
+ const certified={marginalGroups:marginalGroups.map(g=>({...g,status:'bounded',boundMethod:'certified-outer-envelope',fractionRange:[0,1]}))};
+ for(let i=0;i<2;i++)reply({type:'marginal-report',requestId:retried.requestId,result:certified});
+ expect(download).toHaveBeenCalledOnce();
+ const [name,json]=download.mock.calls[0];
+ expect(name).toBe('CasSago_result.json');
+ expect(JSON.parse(String(json)).result.marginalGroups).toEqual(certified.marginalGroups);
+ expect(panel.result).toBe(result);
+ expect(worker.terminate).not.toHaveBeenCalled();
+ panel.ngOnDestroy();
+});
+
+it('recovers from a retained worker message fault with a fresh analysis',()=>{
+ const {panel,list,worker,result,reply,sent}=fittedSession();
+ panel.requestCertifiedExport();
+ const original=sent();
+ worker.onmessageerror({});
+ expect(panel.result).toBe(result);
+ expect(panel.canCertifyMarginals).toBe(false);
+ expect(panel.marginalError).toMatch(/session ended/);
+ expect(worker.terminate).toHaveBeenCalledOnce();
+ panel.run();
+ reply({type:'error',requestId:original.requestId,message:'Late error'});
+ expect(panel.marginalError).toBe('');
+ expect(list).toHaveLength(2);
+ panel.ngOnDestroy();
+});

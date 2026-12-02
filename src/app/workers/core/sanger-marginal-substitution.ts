@@ -1,3 +1,4 @@
+import type {CertificationCheckpoint} from './sanger-marginal-details';
 import {fixedGeometryWitness} from './sanger-fixed-geometry-witness';
 import type {SangerSubstitutionSummary} from '../../models/sanger-analysis';
 import type {MarginalTargetState} from './sanger-marginal-engine';
@@ -7,7 +8,7 @@ import {MarginalLinearSolver,LP_INFINITY,validMarginalSolution,type LinearTerm,t
 /** Joint observable-edit bounds retain all original measured constraints and
  * the learned departure budget. The auxiliary union mass lies between the
  * largest position departure and their sum, capped by the family mass. */
-export function* boundMarginalSubstitutions(target:MarginalTargetState,refs:Prepared[],shares:number[],optimizer:SangerLinearOptimizer,progress:(stage:string)=>void,batch:boolean,reference?:number,verifiedSeeds?:number[][]):Generator<Promise<void>,SangerSubstitutionSummary[]>{
+export function* boundMarginalSubstitutions(target:MarginalTargetState,refs:Prepared[],shares:number[],optimizer:SangerLinearOptimizer,progress:(stage:string)=>void,batch:boolean,reference?:number,verifiedSeeds?:number[][],checkpoint?:CertificationCheckpoint):Generator<Promise<void>,SangerSubstitutionSummary[]>{
  const p:MarginalProgram={...target.program,upper:target.program.upper.slice(),cost:target.program.cost.slice(),rows:target.program.rows.slice()},termsByReference=refs.map(()=>[]as LinearTerm[]),lowerRows=new Set<number>(),upperRows=new Set<number>(),unions:{column:number;mass:LinearTerm[];departures:LinearTerm[][]}[]=[];
  // The original m <= family-mass row supplies the physical bound. A loose
  // finite reference-share box avoids numerically duplicating a derived
@@ -37,6 +38,7 @@ export function* boundMarginalSubstitutions(target:MarginalTargetState,refs:Prep
   try{
    const unresolved:number[]=[];
    for(const h of selected){
+    const pause=checkpoint?.();if(pause)yield pause;
     const endpoint=witnessedEndpoint(h,maximum);
     if(endpoint===undefined)unresolved.push(h);
     else (maximum?hi:lo)[h]=endpoint;
@@ -47,6 +49,7 @@ export function* boundMarginalSubstitutions(target:MarginalTargetState,refs:Prep
    const work=batch?solver.prefetchLinear(unresolved.map(h=>({terms:termsByReference[h],maximize:maximum}))):undefined;
    if(work)yield work;
    for(const h of unresolved){
+    const pause=checkpoint?.();if(pause)yield pause;
     progress('target '+((target.groups.find(g=>g.reference===h)?.target??0)+1)+' · '+refs[h].name+' · '+(maximum?'maximum':'minimum'));
     try{
      const answer=solver.solveToCompletion(termsByReference[h],maximum),x=lift(answer.x,maximum),value=evaluate(termsByReference[h],x);

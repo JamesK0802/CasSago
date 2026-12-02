@@ -38,11 +38,13 @@ export class SangerAnnotationComponent implements OnChanges,AfterViewChecked,OnD
  ngOnDestroy(){this.cancelSweep();}
  @Input() marginalPages:Record<string,import('../../models/sanger-analysis').SangerMarginalPage>={};@Input() marginalBusy:string|null=null;@Input() marginalError='';@Output() alternativePaused=new EventEmitter<void>();@Output() alternativeRequested=new EventEmitter<{groupId:string;cursor:number}>();
  @Output() marginalDetailRequested=new EventEmitter<string>();
+ @Output() marginalDetailClosed=new EventEmitter<string>();
  marginalBoundsOpen=new Set<string>();
  toggleMarginalBounds(row:SangerAnnotationRow){
   if(this.boundsOpen(row)){
    this.marginalBoundsOpen.delete(row.id);
    if(row.marginalFamilyId)this.marginalBoundsOpen.delete(row.marginalFamilyId);
+   this.marginalDetailClosed.emit(row.marginalFamilyId||row.id);
    return;
   }
   this.marginalBoundsOpen.add(row.id);

@@ -6,6 +6,7 @@ import {MarginalLinearSolver,type LinearTerm} from './sanger-marginal-lp';
 import {collectWithinLengthDisplays} from './sanger-marginal-report';
 import {boundMarginalSubstitutions} from './sanger-marginal-substitution';
 
+export type CertificationCheckpoint=()=>Promise<void>|undefined;
 type Progress=(stage:string)=>void;
 type Optimization=NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['optimization']>;
 export interface MarginalGroupDetail {
@@ -19,6 +20,7 @@ function* reportTarget(
  session:MarginalSession,draft:MarginalReportTarget,target:number,solver:MarginalLinearSolver,
  progress:Progress,batch:boolean,optimization:Optimization,stage:Progress=progress,
  options?:{through:number;bounds:CoordinateBounds;parallel:boolean;witnesses:number[][]},
+ checkpoint?:CertificationCheckpoint,
 ):Generator<Promise<void>,SangerMarginalGroup[]>{
  stage('Bounding length proportions · target '+(target+1));
  const families=draft.groups.slice(0,options?.through).map(g=>{
@@ -28,6 +30,7 @@ function* reportTarget(
  const records:MarginalReportFamily[]=[];
  let batchedThrough=-1;
  for(const [index,{g,share,belowReporting}] of families.entries()){
+  const pause=checkpoint?.();if(pause)yield pause;
   progress('Bounding length proportions · target '+(target+1)+' · '+session.refs[g.reference].name+' · '+g.size+' bp');
   if(batch&&!belowReporting&&index>batchedThrough){
    const forms:LinearTerm[][]=[];
@@ -56,7 +59,7 @@ function* reportTarget(
  stage('Bounding base proportions · target '+(target+1));
  const groups:SangerMarginalGroup[]=[];
  const bounds=options?.bounds??localBoundCertificates(draft.program,draft.point,draft.groups,session.optimizer);
- try{reportMarginalBases(session,draft,records,groups,target,session.budget,solver,progress,entry=>optimization.push(entry),bounds);}
+ try{yield* reportMarginalBases(session,draft,records,groups,target,session.budget,solver,progress,entry=>optimization.push(entry),bounds,checkpoint);}
  finally{if(!options)bounds.dispose();}
  return groups;
 }
@@ -69,7 +72,7 @@ const substitutionDetails=new WeakMap<MarginalSession,Map<string,SangerSubstitut
 const completedReports=new WeakMap<MarginalSession,SangerAnalysisResult>();
 
 export function* certifyMarginalGroup(
- result:SangerAnalysisResult,groupId:string,progress:Progress,batch:boolean,
+ result:SangerAnalysisResult,groupId:string,progress:Progress,batch:boolean,checkpoint?:CertificationCheckpoint,
 ):Generator<Promise<void>,MarginalGroupDetail>{
  const session=marginalSessions.get(result);
  const target=session?.targets.findIndex(t=>t.groups.some(g=>g.id===groupId))??-1;
@@ -100,7 +103,7 @@ export function* certifyMarginalGroup(
    const updated=yield* reportTarget(session,draft,target,solver,progress,batch,[],progress,{
     through:warm?draft.groups.length:index+1,bounds:coordinateBounds!,
     parallel,witnesses,
-   });
+   },checkpoint);
    parents=updated;
    parentReports.set(draft,parents);
   }
@@ -108,7 +111,7 @@ export function* certifyMarginalGroup(
   if(!parent)throw Error('The selected family has no reportable mass.');
   group={...parent};
   progress('Separating supported within-length display profiles');
-  yield* collectWithinLengthDisplays(session,[group],session.threshold,parallel||batch&&solver.hasLargeFlatConicRoute?solver:undefined,true,witnesses);
+  yield* collectWithinLengthDisplays(session,[group],session.threshold,parallel||batch&&solver.hasLargeFlatConicRoute?solver:undefined,true,witnesses,checkpoint);
  }finally{coordinateBounds?.dispose();solver.dispose();}
  let summaries=substitutionDetails.get(session);
  if(!summaries){summaries=new Map();substitutionDetails.set(session,summaries);}
@@ -118,7 +121,7 @@ export function* certifyMarginalGroup(
   progress('Bounding substitution signal across length groups');
   let witnesses=substitutionWitnesses.get(draft);
   if(!witnesses){witnesses=[];substitutionWitnesses.set(draft,witnesses);}
-  [substitution]=yield* boundMarginalSubstitutions(draft,session.refs,session.shares,session.optimizer,progress,batch,internal.reference,witnesses);
+  [substitution]=yield* boundMarginalSubstitutions(draft,session.refs,session.shares,session.optimizer,progress,batch,internal.reference,witnesses,checkpoint);
   summaries.set(key,substitution);
  }
  const detail={group,substitution};
@@ -128,7 +131,7 @@ export function* certifyMarginalGroup(
 
 /** Explicit certification of a retained fit for export and diagnostics. */
 export function* certifyMarginalReport(
- fitted:SangerAnalysisResult,progress:Progress=()=>{},batch=false,
+ fitted:SangerAnalysisResult,progress:Progress=()=>{},batch=false,checkpoint?:CertificationCheckpoint,
 ):Generator<Promise<void>,SangerAnalysisResult>{
  if(!fitted.marginalReport)return fitted;
  const session=marginalSessions.get(fitted);
@@ -149,12 +152,12 @@ export function* certifyMarginalReport(
  };
  try{
   for(const [target,draft] of targets.entries()){
-   groups.push(...(yield* reportTarget(session,draft,target,solver,progress,batch,optimization,tick)));
+   groups.push(...(yield* reportTarget(session,draft,target,solver,progress,batch,optimization,tick,undefined,checkpoint)));
   }
   tick('Bounding substitution signal across length groups');
-  for(const draft of targets)substitutionSummaries.push(...(yield* boundMarginalSubstitutions(draft,refs,shares,optimizer,s=>progress('Bounding substitution signal across length groups · '+s),batch)));
+  for(const draft of targets)substitutionSummaries.push(...(yield* boundMarginalSubstitutions(draft,refs,shares,optimizer,s=>progress('Bounding substitution signal across length groups · '+s),batch,undefined,undefined,checkpoint)));
   tick('Separating supported within-length display profiles');
-  yield* collectWithinLengthDisplays(session,groups,session.threshold,batch&&solver.hasLargeFlatConicRoute?solver:undefined);
+  yield* collectWithinLengthDisplays(session,groups,session.threshold,batch&&solver.hasLargeFlatConicRoute?solver:undefined,false,undefined,checkpoint);
  }finally{solver.dispose();}
  tick('Preparing length and base-range results');
  const annotations=fitted.annotations?.map(a=>({...a,marginalGroups:groups.filter(g=>g.reference===a.name)}));

@@ -1,3 +1,4 @@
+import type {CertificationCheckpoint} from './sanger-marginal-details';
 import type {SangerMarginalGroup} from '../../models/sanger-analysis';
 import type {MarginalSession} from './sanger-marginal-engine';
 import type {MarginalLinearSolver} from './sanger-marginal-lp';
@@ -7,7 +8,7 @@ import {withinLengthDisplay} from './sanger-marginal-display';
  * When their geometry matches, the existing flat solver can batch them.
  * Expanded insertion transports keep their own geometry and serial solver. */
 export function* collectWithinLengthDisplays(
- session:MarginalSession,groups:SangerMarginalGroup[],threshold:number,shared?:MarginalLinearSolver,strict=false,witnesses:number[][]=[],
+ session:MarginalSession,groups:SangerMarginalGroup[],threshold:number,shared?:MarginalLinearSolver,strict=false,witnesses:number[][]=[],checkpoint?:CertificationCheckpoint,
 ):Generator<Promise<void>,void>{
  const displayById=new Map(groups.map(group=>[group.id,group]));
  function* reports(){
@@ -20,7 +21,10 @@ export function* collectWithinLengthDisplays(
   for(const {display,steps} of reports()){
    try{
     let step=steps.next();
-    while(!step.done)step=steps.next(step.value.serial());
+    while(!step.done){
+     const pause=checkpoint?.();if(pause)yield pause;
+     step=steps.next(step.value.serial());
+    }
     display.displayComponents=step.value;
    }catch(error){if(strict)throw error;}
    finally{steps.return(undefined);}
@@ -33,6 +37,7 @@ export function* collectWithinLengthDisplays(
  });
  try{
   while(active.some(job=>!job.step.done)){
+   const pause=checkpoint?.();if(pause)yield pause;
    const common=active.filter(job=>!job.step.done&&job.step.value.program===shared.program).slice(0,4);
    const ready=common.length?common:active.filter(job=>!job.step.done).slice(0,1);
    const pending=shared.prefetchLinear(common.flatMap(job=>job.step.done?[]:job.step.value.directions),strict);

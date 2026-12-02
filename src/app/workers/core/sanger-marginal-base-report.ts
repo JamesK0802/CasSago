@@ -1,3 +1,4 @@
+import type {CertificationCheckpoint} from './sanger-marginal-details';
 import type {SangerAnalysisResult,SangerMarginalGroup} from '../../models/sanger-analysis';
 import type {localBoundCertificates} from './sanger-local-bound-certificate';
 import {marginalInputEvent,type MarginalInternalGroup,type MarginalSession,type MarginalReportTarget} from './sanger-marginal-engine';
@@ -33,13 +34,13 @@ export function fittedMarginalGroup(ref:Prepared,draft:MarginalReportTarget,g:Ma
 }
 
 /** Certify only the requested records while retaining the whole physical model. */
-export function reportMarginalBases(
+export function* reportMarginalBases(
  context:Pick<MarginalSession,'refs'|'optimizer'>,
  draft:MarginalReportTarget,
  records:MarginalReportFamily[],groups:SangerMarginalGroup[],target:number,budget:number,
  solver:MarginalLinearSolver,progress:(stage:string)=>void,
  recordOptimization:(entry:Optimization[number])=>void,
- localBounds:ReturnType<typeof localBoundCertificates>,
+ localBounds:ReturnType<typeof localBoundCertificates>,checkpoint?:CertificationCheckpoint,
 ){
  const {refs}=context,{program,point,qs,signatures}=draft;
  let fallbackQueries=0,fallbackSeconds=0;
@@ -48,7 +49,7 @@ export function reportMarginalBases(
    const endpointWitness=marginalEndpointWitnesses(program,point),boundCache=new Map<string,[number,number]>();
    // Process all groups at one coordinate before releasing its workspace.
    // This preserves warm solves without retaining a native LP per coordinate.
-   for(const p of qs){progress('Bounding base proportions · target '+(target+1)+' · read '+(p+1));for(const record of records){const{g,weak,bases}=record,ref=refs[g.reference],forms=g.bases.get(p)!,extremes=weak?[false,false,false,false]:endpointWitness(g,p),estimate=forms.map(f=>g.fraction?Math.max(0,evaluate(f,point))/g.fraction:0),lower:number[]=Array(4).fill(0),upper:number[]=Array(4).fill(1),dependent=estimate.indexOf(Math.max(...estimate));
+   for(const p of qs){const pause=checkpoint?.();if(pause)yield pause;progress('Bounding base proportions · target '+(target+1)+' · read '+(p+1));for(const record of records){const{g,weak,bases}=record,ref=refs[g.reference],forms=g.bases.get(p)!,extremes=weak?[false,false,false,false]:endpointWitness(g,p),estimate=forms.map(f=>g.fraction?Math.max(0,evaluate(f,point))/g.fraction:0),lower:number[]=Array(4).fill(0),upper:number[]=Array(4).fill(1),dependent=estimate.indexOf(Math.max(...estimate));
      if(!weak){for(let b=0;b<4;b++){if(b===dependent)continue;const form=forms[b];if(!form.length){lower[b]=0;upper[b]=0;}else if(identical(form,g.mass)){lower[b]=1;upper[b]=1;}else{const key=g.id+':'+b+':'+signatures.get(p);let bound=boundCache.get(key);if(!bound){const lo=extremes.some((yes,a)=>yes&&a!==b)?0:Math.max(0,Math.min(1,((certifiedBound(p,form))-1e-7)/Math.max(1e-30,g.fractionRange[1]))),hi=extremes[b]?1:g.fractionRange[0]>1e-8?Math.min(1,((certifiedBound(p,form,true))+1e-7)/g.fractionRange[0]):1;bound=[lo,hi];boundCache.set(key,bound);}lower[b]=bound[0];upper[b]=bound[1];}}lower[dependent]=Math.max(0,1-upper.reduce((n,v,b)=>n+(b===dependent?0:v),0));upper[dependent]=Math.min(1,1-lower.reduce((n,v,b)=>n+(b===dependent?0:v),0));}
      bases.push({position:ref.reverse?ref.input.sequence.length-ref.offset-p-1:ref.offset+p,estimate,lower,upper});
    }}
