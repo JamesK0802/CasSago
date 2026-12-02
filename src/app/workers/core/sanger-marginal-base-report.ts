@@ -5,7 +5,7 @@ import {marginalInputEvent,type MarginalInternalGroup,type MarginalSession,type 
 import type {Prepared} from './sanger-path-common';
 import {fittedMarginalRepresentative} from './sanger-marginal-representative';
 import {marginalEndpointWitnesses} from './sanger-marginal-witness';
-import type {LinearTerm,MarginalLinearSolver} from './sanger-marginal-lp';
+import {MarginalLinearSolver,marginalViolation,type LinearTerm} from './sanger-marginal-lp';
 
 type Optimization = NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['optimization']>;
 export interface MarginalReportFamily {
@@ -42,7 +42,8 @@ export function* reportMarginalBases(
  recordOptimization:(entry:Optimization[number])=>void,
  localBounds:ReturnType<typeof localBoundCertificates>,checkpoint?:CertificationCheckpoint,
 ){
- const {refs}=context,{program,point,qs,signatures}=draft;
+ const {refs,optimizer}=context,{program,point,qs,signatures}=draft;
+ let substitutionSolver:MarginalLinearSolver|undefined;
  let fallbackQueries=0,fallbackSeconds=0;
    const certifiedBound=(q:number,terms:LinearTerm[],maximum=false)=>{const bound=localBounds.outerBound(q,terms,maximum);if(bound!==undefined)return bound;const started=performance.now();fallbackQueries++;try{return solver.solve(terms,maximum).value;}finally{fallbackSeconds+=(performance.now()-started)/1000;}};
   try{
@@ -59,10 +60,55 @@ export function* reportMarginalBases(
     if(g.size===0){
      // Fréchet bounds on unchanged molecules: position marginals do not phase
      // multiple substitutions onto the same molecules.
-     const shifts=[...new Set(g.edges.map(e=>e.incoming))];if(shifts.length===1)result.baselineReadOffset=ref.reverse?shifts[0]:-shifts[0];if(shifts.length===1&&!weak){let total=0,largest=0;for(let i=0;i<qs.length;i++){const b=DNA.indexOf(ref.sequence[qs[i]-shifts[0]]);if(b<0)continue;total+=g.fractionRange[1]*(1-bases[i].lower[b]);largest=Math.max(largest,g.fractionRange[0]*(1-bases[i].upper[b]));}total=Math.min(total,budget);result.unmodifiedRange=[Math.max(0,(g.fractionRange[0]-total)/share),Math.max(0,Math.min(1,(g.fractionRange[1]-largest)/share))];result.substitutionRange=[largest/share,Math.min(g.fractionRange[1],total)/share];}else{result.unmodifiedRange=[0,Math.min(1,g.fractionRange[1]/share)];result.substitutionRange=[0,Math.min(1,g.fractionRange[1]/share)];}
+     const shifts=[...new Set(g.edges.map(e=>e.incoming))];
+     if(shifts.length===1)result.baselineReadOffset=ref.reverse?shifts[0]:-shifts[0];
+     if(shifts.length===1&&!weak){
+      let total=0,largest=0;
+      for(const [i,q] of qs.entries()){
+       const base=DNA.indexOf(ref.sequence[q-shifts[0]]);
+       if(base<0)continue;
+       total+=g.fractionRange[1]*(1-bases[i].lower[base]);
+       largest=Math.max(largest,g.fractionRange[0]*(1-bases[i].upper[base]));
+      }
+      total=Math.min(total,budget,g.fractionRange[1]);
+      if(largest<=1e-7){
+       // Taking independent extrema for family mass and conditional WT can
+       // lose definite substitution support. At one coordinate every
+       // off-diagonal flow is a distinct substitution in this length family.
+       const strongest=draft.positions.reduce<{q:number;terms:LinearTerm[];mass:number}|undefined>((best,q)=>{
+        const terms=g.departures?.get(q);
+        const mass=terms?evaluate(terms,point):0;
+        return terms&&mass>(best?.mass??draft.tolerance*share)?{q,terms,mass}:best;
+       },undefined);
+       if(strongest){
+        const pause=checkpoint?.();
+        if(pause)yield pause;
+        progress('Certifying observed substitution support · target '+(target+1)+' · read '+(strongest.q+1));
+        const started=performance.now();
+        fallbackQueries++;
+        try{
+         if(!substitutionSolver){
+          substitutionSolver=new MarginalLinearSolver({...program,localBlocks:undefined},optimizer);
+          substitutionSolver.setTimeSlice(30);
+         }
+         const fit=substitutionSolver.solve(strongest.terms);
+         const lower=substitutionSolver.objectiveLowerBound();
+         if(lower!==undefined&&Math.abs(fit.value-lower)<=1e-7&&marginalViolation(program,fit.x)<=1e-7){
+          largest=Math.max(largest,Math.min(total,lower-1e-7));
+         }
+        }catch{/* An uncertified endpoint retains the existing outer envelope. */}
+        finally{fallbackSeconds+=(performance.now()-started)/1000;}
+       }
+      }
+      result.unmodifiedRange=[Math.max(0,(g.fractionRange[0]-total)/share),Math.max(0,Math.min(1,(g.fractionRange[1]-largest)/share))];
+      result.substitutionRange=[largest/share,total/share];
+     }else{
+      result.unmodifiedRange=[0,Math.min(1,g.fractionRange[1]/share)];
+      result.substitutionRange=[0,Math.min(1,g.fractionRange[1]/share)];
+     }
     }
     if(ref.reverse)result.bases=result.bases.map(p=>({...p,estimate:[...p.estimate].reverse(),lower:[...p.lower].reverse(),upper:[...p.upper].reverse()}));
     groups.push(result);
    }
-  }finally{recordOptimization({target:target+1,variables:program.upper.length,rows:program.rows.length,coefficients:program.rows.reduce((n,r)=>n+r.terms.length,0),bounds:{geometrySolves:localBounds.geometryCache?.solves||0,geometryCacheHits:localBounds.geometryCache?.hits||0,localQueries:localBounds.stats.queries,localSeconds:localBounds.stats.seconds,fallbackQueries,fallbackSeconds},solver:structuredClone(solver.diagnostics)});}
+  }finally{substitutionSolver?.dispose();recordOptimization({target:target+1,variables:program.upper.length,rows:program.rows.length,coefficients:program.rows.reduce((n,r)=>n+r.terms.length,0),bounds:{geometrySolves:localBounds.geometryCache?.solves||0,geometryCacheHits:localBounds.geometryCache?.hits||0,localQueries:localBounds.stats.queries,localSeconds:localBounds.stats.seconds,fallbackQueries,fallbackSeconds},solver:structuredClone(solver.diagnostics)});}
 }

@@ -4,7 +4,7 @@ import {retrieveMarginalTruth} from './core/sanger-marginal-truth-retrieval';
 /// <reference lib="webworker" />
 import{certifyNativeBenchmark}from'../utils/sanger-native-signal-certificate';
 import{assessSangerBenchmark}from'../utils/sanger-benchmark-assessment';
-import {fitAutomaticSanger} from './core/sanger-automatic';
+import {fitAutomaticSanger,usesMarginalFit} from './core/sanger-automatic';
 import type {ConicBatch,ConicBatchModel} from './core/sanger-conic-batch';
 import {marginalSessions} from './core/sanger-marginal-engine';
 import {marginalAlternativePage} from './core/sanger-marginal-alternatives';
@@ -139,8 +139,9 @@ addEventListener('message',async({data})=>{
    postMessage({type:'benchmark',assessment});return;
   }
   if(data.action!=='automatic')throw Error('Unsupported Sanger request. Use automatic analysis.');
-  if(data.groupRecovery&&data.primer)postMessage({type:'progress',stage:'Loading common sequence optimizer'});
-  const solver=data.groupRecovery&&data.primer?await localOptimizer():undefined;
+  const needsOptimizer=usesMarginalFit(data);
+  if(needsOptimizer)postMessage({type:'progress',stage:'Loading common sequence optimizer'});
+  const solver=needsOptimizer?await localOptimizer():undefined;
   // Only the active result can serve lazy queries. Release the preceding
   // physical model before constructing its replacement, even if UI rows remain.
   if(lastResult)marginalSessions.delete(lastResult);

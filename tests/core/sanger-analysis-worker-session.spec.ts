@@ -3,7 +3,10 @@ import {afterEach,expect,it,vi} from 'vitest';
 const fit=vi.hoisted(()=>vi.fn());
 const group=vi.hoisted(()=>vi.fn());
 const report=vi.hoisted(()=>vi.fn());
-vi.mock('../../src/app/workers/core/sanger-automatic',()=>({fitAutomaticSanger:fit}));
+vi.mock('../../src/app/workers/core/sanger-automatic',async importOriginal=>({
+ ...await importOriginal<typeof import('../../src/app/workers/core/sanger-automatic')>(),
+ fitAutomaticSanger:fit,
+}));
 vi.mock('../../src/app/workers/core/sanger-marginal-details',()=>({certifyMarginalGroup:group,certifyMarginalReport:report}));
 
 afterEach(()=>{
@@ -21,7 +24,11 @@ it('releases a cancelled certification and uses the original fit after a recover
  const send=(data:object)=>handle({data});
  const fitted={marginalReport:'fitted-points',marginalGroups:[]};
  fit.mockReturnValue(fitted);
- await send({action:'automatic'});
+ // Paired reads use their own adapter. Without a worker URL in this test,
+ // an accidental WASM preload would fail before this fit could run.
+ const paired={action:'automatic',groupRecovery:true,primer:'ACGTACGTACGT',additionalReads:[{}]};
+ await send(paired);
+ expect(fit).toHaveBeenCalledExactlyOnceWith(paired,expect.any(Function),undefined);
  expect(post).toHaveBeenLastCalledWith({type:'result',result:fitted});
 
  const release=vi.fn();
