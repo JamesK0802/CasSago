@@ -1,3 +1,4 @@
+import {measuredPhotonBounds} from './sanger-measured-photon-bounds';
 import {emissionUncertainty} from './sanger-emission-uncertainty';
 import {calibrateRegionalResponse} from './sanger-regional-calibration';
 import {rebasePhotonForms} from './sanger-photon-state-rebase';
@@ -20,7 +21,7 @@ import {MarginalLinearSolver,LP_INFINITY,type MarginalProgram,type LinearTerm} f
 const DNA='ACGT',SUB_RADIUS=45;
 export interface MarginalEdge {prefixColumns?:number[];reference:number;target:number;incoming:number;outgoing:number;size:number;start:number;mass:number;free:Map<number,number[]>}
 export interface MarginalInternalGroup {sharedInsertions?:boolean;flow?:Map<number,{unchanged:{base:number;column:number;cap:LinearTerm[]}[];changed:number[]}>;dye?:Map<number,LinearTerm[][]>;departures?:Map<number,LinearTerm[]>;id:string;reference:number;target:number;size:number;mass:LinearTerm[];bases:Map<number,LinearTerm[][]>;edges:MarginalEdge[];fraction:number;fractionRange:[number,number]}
-export interface MarginalMeasurement {position:number;forms:LinearTerm[][];total:LinearTerm[];observed:number[]}
+export interface MarginalMeasurement {position:number;measuredTotal?:[number,number];forms:LinearTerm[][];total:LinearTerm[];observed:number[]}
 export interface MarginalTargetState {primaryPoint?:number[];measurements?:MarginalMeasurement[];program:MarginalProgram;groups:MarginalInternalGroup[];edges:MarginalEdge[];point:number[];positions:number[];tolerance:number}
 export interface MarginalReportTarget extends MarginalTargetState {qs:number[];signatures:Map<number,number>}
 export interface MarginalSession {refs:Prepared[];shares:number[];targets:MarginalReportTarget[];noise:number;budget:number;threshold:number;optimizer:SangerLinearOptimizer;pages:Map<string,unknown>}
@@ -35,14 +36,25 @@ export function marginalInputEvent(ref:Prepared,start:number,end:number,inserted
  * Flanks identify length marginals; local geometry and base flows retain
  * uncertainty. No input allele count, truth, reporting threshold or synth selector
  * enters fitting. A single fitted display proposal is saved per family; further alternatives are lazy. */
+class UnresolvedDonorFluorescence extends Error {}
 export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer):SangerAnalysisResult{
+ try{
+  return fitMeasuredDomain(input,progress,optimizer,false);
+ }catch(error){
+  if(!(error instanceof UnresolvedDonorFluorescence))throw error;
+  progress('Qualifying an independent measured photon bound');
+  return fitMeasuredDomain(input,progress,optimizer,true);
+ }
+}
+function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer,useMeasuredBounds:boolean):SangerAnalysisResult{
 
  const representativeRefit:NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['representativeRefit']>=[],optimization:NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['optimization']>=[],timings:{stage:string;seconds:number}[]=[],started=performance.now();let last=started,stage='Registering measured fluorescence';
  const tick=(next:string)=>{const now=performance.now();if(now>last)timings.push({stage,seconds:(now-last)/1000});last=now;stage=next;progress(next);};
- const {refs,report,maxDeletion,maxInsertion}=prepare(input.amplicons,input.primer,input.settings),observation=prepareMeasuredObservation(refs,input.control,input.sample,input.settings,s=>tick(s)),{raw,calibration,quality}=observation,shares=observation.shares.slice(),noise=Math.sqrt(observation.noise),analysisEnd=Math.min(observation.end,observation.c.length-maxDeletion*refs[0].cuts.length-1,quality.end-maxDeletion*refs[0].cuts.length-1),groups:SangerMarginalGroup[]=[],lengths:{size:number;fraction:number}[][][]=[],count=refs[0].cuts.length;let squaredError=0,signalVariance=0,signalRows=0,heldOutError=0,heldOutVariance=0,heldOutRows=0;
+ const {refs,report,maxDeletion,maxInsertion}=prepare(input.amplicons,input.primer,input.settings),observation=prepareMeasuredObservation(refs,input.control,input.sample,input.settings,s=>tick(s),useMeasuredBounds),{raw,calibration,quality}=observation,shares=observation.shares.slice(),noise=Math.sqrt(observation.noise),analysisEnd=Math.min(observation.end,observation.c.length-maxDeletion*refs[0].cuts.length-1,quality.end-maxDeletion*refs[0].cuts.length-1),groups:SangerMarginalGroup[]=[],lengths:{size:number;fraction:number}[][][]=[],count=refs[0].cuts.length;let squaredError=0,signalVariance=0,signalRows=0,heldOutError=0,heldOutVariance=0,heldOutRows=0;
  let discordantPositions=0,maxPositionRmse=0;
  let regionalResponse=(h:number,p:number)=>1;
- const responseScale=shares.map(()=>1),emissions=observation.intensity.responses,emissionMeans=observation.intensity.novelByReference,cycleEnvelope=observation.intensity.cycleEnvelope,dyeAt=(h:number,p:number,dye:number[])=>observation.transferByReference.apply(h,p,dye).map(v=>v*responseScale[h]*regionalResponse(h,p)*cycleEnvelope(h,p)),emit=(h:number,shift:number,p:number)=>dyeAt(h,p,emissions[h][p-shift]?.map(v=>v/cycleEnvelope(h,p-shift))||emissionMeans[h][DNA.indexOf(refs[h].sequence[p-shift])]||[0,0,0,0]);
+ let applyTransfer=observation.transferByReference.apply;
+ const responseScale=shares.map(()=>1),emissions=observation.intensity.responses,emissionMeans=observation.intensity.novelByReference,cycleEnvelope=observation.intensity.cycleEnvelope,dyeAt=(h:number,p:number,dye:number[])=>applyTransfer(h,p,dye).map(v=>v*responseScale[h]*regionalResponse(h,p)*cycleEnvelope(h,p)),emit=(h:number,shift:number,p:number)=>dyeAt(h,p,emissions[h][p-shift]?.map(v=>v/cycleEnvelope(h,p-shift))||emissionMeans[h][DNA.indexOf(refs[h].sequence[p-shift])]||[0,0,0,0]);
  tick('Fitting invariant-flank length proportions');
  const flankPositions:number[][]=[],flowWindows:RegionalLengthWindow[]=[];
  for(let t=0;t<count;t++){
@@ -56,15 +68,86 @@ export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>voi
   );
   flankPositions.push(ps);flowWindows.push({classes:refs.flatMap((_,h)=>Array.from({length:(t+1)*(maxDeletion+maxInsertion)+1},(_,i)=>({reference:h,size:i-(t+1)*maxDeletion}))).map(c=>({...c,column:ps.flatMap(p=>mixPhase(emit(c.reference,c.size,p),emit(c.reference,c.size,phaseNeighbor(p,calibration.lag)),calibration.lag))})),observed:ps.flatMap(p=>raw[p])});
  }
- const preliminary=regionalLengthInitialization(flowWindows,flankPositions,shares,observation.fitDelta,observation.transferByReference),initialization=calibrateRegionalResponse(flowWindows,flankPositions,shares,preliminary.delta,{positions:observation.trainingPositions,columns:refs.map((_,h)=>observation.trainingPositions.flatMap(p=>mixPhase(emit(h,0,p),emit(h,0,phaseNeighbor(p,calibration.lag)),calibration.lag))),observed:observation.trainingPositions.flatMap(p=>raw[p])}),robustDelta=initialization.delta;
+ const preliminary=regionalLengthInitialization(flowWindows,flankPositions,shares,observation.fitDelta,observation.transferByReference);
+ let initialization=calibrateRegionalResponse(flowWindows,flankPositions,shares,preliminary.delta,{positions:observation.trainingPositions,columns:refs.map((_,h)=>observation.trainingPositions.flatMap(p=>mixPhase(emit(h,0,p),emit(h,0,phaseNeighbor(p,calibration.lag)),calibration.lag))),observed:observation.trainingPositions.flatMap(p=>raw[p])});
+ const robustDelta=initialization.delta;
+ let phasePrior=initialization.lengths;
+ if(observation.shares!==observation.controlCalibration.shares){
+  const untransferred=(h:number,shift:number,p:number)=>{
+   const donor=p-shift;
+   const dye=emissions[h][donor]?.map(v=>v/cycleEnvelope(h,donor))
+    ||emissionMeans[h][DNA.indexOf(refs[h].sequence[donor])]||[0,0,0,0];
+   return dye.map(v=>v*cycleEnvelope(h,p));
+  };
+  const column=(h:number,shift:number,positions:number[])=>positions.flatMap(p=>
+   mixPhase(untransferred(h,shift,p),untransferred(h,shift,phaseNeighbor(p,calibration.lag)),calibration.lag));
+  const candidate=flowWindows.map((w,t)=>({...w,classes:w.classes.map(c=>({...c,column:column(c.reference,c.size,flankPositions[t])}))}));
+  const validate=(fit:typeof initialization)=>flankPositions.reduce((total,positions,t)=>positions.reduce((sum,p,i)=>{
+   if(Math.floor(p/5)%3!==2)return sum;
+   return sum+raw[p].reduce((v,y,b)=>v+(y-fit.trainingPredictions[t][4*i+b])**2,0);
+  },total),0);
+  try{
+   const initial=regionalLengthInitialization(candidate,flankPositions,shares,observation.fitDelta);
+   const fit=calibrateRegionalResponse(candidate,flankPositions,shares,initial.delta,{positions:observation.trainingPositions,
+    columns:refs.map((_,h)=>column(h,0,observation.trainingPositions)),observed:observation.trainingPositions.flatMap(p=>raw[p])});
+   if(validate(fit)<validate(initialization))phasePrior=fit.lengths;
+  }catch{/* Keep the existing integrated-area prior if the proposal fails. */}
+ }
+ if(useMeasuredBounds){
+  const transfer=observation.transferByReference;
+  const equivalentMarkerGroups=Array.from(DNA,base=>{
+   const markerSets=new Map<string,number[]>();
+   for(const [h,ref] of refs.entries()){
+    const signature=observation.trainingPositions.filter(p=>ref.sequence[p]===base).join(',');
+    const members=markerSets.get(signature)||[];
+    members.push(h);
+    markerSets.set(signature,members);
+   }
+   return refs.map((_,h)=>[...markerSets.values()].find(members=>members.includes(h))!);
+  });
+  const pooledTransfer=(h:number,p:number,dye:number[])=>{
+   const original=transfer.apply(h,p,dye);
+   return original.map((v,b)=>{
+    const references=equivalentMarkerGroups[b][h];
+    if(references.length<=1)return v;
+    const mass=references.reduce((sum,j)=>sum+shares[j],0);
+    return mass?dye[b]*references.reduce((sum,j)=>sum+shares[j]*transfer.apply(j,p,[1,1,1,1])[b],0)/mass:v;
+   });
+  };
+  const prefixError=(transform:typeof pooledTransfer)=>Math.sqrt(observation.validationPositions.reduce((s,p)=>{
+   const photons:number[]=shares.reduce((v,w,h)=>transform(h,p,emissions[h][p]).map((x,b)=>v[b]+w*x),[0,0,0,0]);
+   const sum=photons.reduce((a,b)=>a+b,0);
+   return s+photons.reduce((x,y,b)=>x+(y/sum-raw[p][b])**2,0);
+  },0)/(4*observation.validationPositions.length));
+  // The candidate and original transfer predict the same independent prefix.
+  // The selected model is refit on original training folds only.
+  const grouped=equivalentMarkerGroups.some(groups=>groups.some(members=>members.length>1));
+  if(grouped&&prefixError(pooledTransfer)<prefixError(applyTransfer)){
+   applyTransfer=pooledTransfer;
+   const alternative=flowWindows.map((w,t)=>({...w,classes:w.classes.map(c=>({...c,
+    column:flankPositions[t].flatMap(p=>mixPhase(emit(c.reference,c.size,p),
+     emit(c.reference,c.size,phaseNeighbor(p,calibration.lag)),calibration.lag)),
+   }))}));
+   initialization=calibrateRegionalResponse(alternative,flankPositions,shares,robustDelta,{
+    positions:observation.trainingPositions,
+    columns:refs.map((_,h)=>observation.trainingPositions.flatMap(p=>mixPhase(emit(h,0,p),emit(h,0,phaseNeighbor(p,calibration.lag)),calibration.lag))),
+    observed:observation.trainingPositions.flatMap(p=>raw[p]),
+   });
+   phasePrior=initialization.lengths;
+  }
+ }
  // Reference brightness is a nuisance distinct from control molecule share.
  // Its flank estimate uses a paired-prefix predictive prior, whose variance
  // includes the actual ADC floor. The same correction applies to every input.
  regionalResponse=initialization.at;
  lengths.push(...initialization.lengths);
  for(let t=0;t<count;t++)for(let i=0;i<flankPositions[t].length;i++)if(Math.floor(flankPositions[t][i]/5)%3===2)for(let b=0;b<4;b++){const y=raw[flankPositions[t][i]][b],prediction=initialization.trainingPredictions[t][4*i+b];heldOutError+=(y-prediction)**2;heldOutVariance+=(y-.25)**2;heldOutRows++;}
+ const cvRmse=Math.sqrt(heldOutError/Math.max(1,heldOutRows));
+ const passesChecks=calibration.validationR2>=.8&&cvRmse<=Math.max(.005,3*noise);
+ if(useMeasuredBounds&&!passesChecks)
+  throw Error('The calibrated donor model failed independent flank validation.');
  const program:MarginalProgram={upper:[],cost:[],rows:[]},variable=(upper:number,cost=0)=>{const id=program.upper.length;program.upper.push(upper);program.cost.push(cost);return id;},row=(terms:LinearTerm[],lower:number,upper:number)=>program.rows.push({terms:sumTerms([terms]),lower,upper}),states=flowWindows.map(w=>refs.map((_,h)=>w.classes.flatMap(c=>c.reference===h?[{size:c.size,fraction:shares[h],column:variable(shares[h])}]:[]))),drafts:MarginalReportTarget[]=[],photons=new Map<number,LinearTerm[][]>(),intensityFloor=new Map<number,number>(),allDepartures:LinearTerm[]=[],allEdges:MarginalEdge[]=[],blockColumns=new Map<number,Set<number>>();
- const uncertainEmission=emissionUncertainty(program,shares,refs.map(r=>r.sequence),emissions,observation.intensity.allocationBounds,blockColumns);
+ const uncertainEmission=emissionUncertainty(program,shares,refs.map(r=>r.sequence),emissions,observation.intensity.allocationBounds,blockColumns,observation.controlCalibration.shares,useMeasuredBounds);
  for(let t=0;t<count;t++)for(let h=0;h<refs.length;h++)row(states[t][h].map(c=>[c.column,1]),shares[h],shares[h]);
  for(let target=0;target<count;target++){
   tick('Constructing joint marginal constraints · target '+(target+1));
@@ -143,8 +226,50 @@ export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>voi
  // Those cycles are invariant-flank evidence, not cut-proximal SNP measurements.
  // Retain their exact origin-flow photons and the same flank RSS confidence rule.
  const firstMeasured=Math.min(...drafts.map(d=>d.positions[0])),allMeasurements:MarginalMeasurement[]=[],localMeasurements:MarginalMeasurement[]=[],localReadCycles=new Set(drafts.flatMap((d,t)=>d.positions.filter(p=>refs.some((r,h)=>{const incoming=t?states[t-1][h].map(s=>s.size):[0];return p>=r.cuts[t]-Math.max(SUB_RADIUS,maxDeletion+3)+Math.min(...incoming)&&p<=r.cuts[t]+Math.max(SUB_RADIUS,maxInsertion+3)+Math.max(...incoming);})))),spectralMeasurements=new Map<number,MarginalMeasurement[]>();
+ const absoluteBounds=useMeasuredBounds?measuredPhotonBounds({
+  controlStrength:observation.controlSignal.strength,sampleAreas:observation.sampleSignal.areas,
+  sampleTrim:observation.sr.trim,gains:calibration.gains,trainingPositions:observation.trainingPositions,
+  validationPositions:observation.validationPositions,expectedTotal:p=>shares.reduce((sum,share,h)=>{
+   const photons=mixPhase(emit(h,0,p),emit(h,0,phaseNeighbor(p,calibration.lag)),calibration.lag);
+   return sum+share*photons.reduce((n,value)=>n+value,0);
+  },0),
+ },analysisEnd-firstMeasured):undefined;
  const invariant=(q:number)=>{let t=-1;for(let j=0;j<drafts.length;j++)if(q>drafts[j].positions.at(-1)!)t=j;if(t<0)throw Error('No calibrated cumulative phase is available for the requested measurement.');const forms:LinearTerm[][]=[[],[],[],[]];let floor=Infinity;for(let h=0;h<refs.length;h++)for(const state of states[t][h]){const dye=emit(h,state.size,q);floor=Math.min(floor,dye.reduce((a,b)=>a+b,0)*(1+(observation.intensity.allocationBounds[h]?.[q-state.size]?.[0]||0)));const correction=uncertainEmission([[state.column,1]],h,q-state.size,q);for(let b=0;b<4;b++)forms[b].push([state.column,dye[b]],...correction.map(([i,w])=>[i,w*dye[b]]as LinearTerm));}photons.set(q,forms);intensityFloor.set(q,floor);return forms;};
- for(let p=firstMeasured;p<analysisEnd;p++){const neighbor=phaseNeighbor(p,calibration.lag),spectral=!localReadCycles.has(p)&&(!calibration.lag||!localReadCycles.has(neighbor)),forms=[0,1,2,3].map(b=>sumTerms([[p,1-Math.abs(calibration.lag)],[neighbor,Math.abs(calibration.lag)]].filter(([,w])=>w>0).map(([q,w])=>(photons.get(q)||invariant(q))[b].map(([i,v])=>[i,v*w]as LinearTerm)))),total=sumTerms(forms),floor=Math.min(intensityFloor.get(p)!,intensityFloor.get(neighbor)??intensityFloor.get(p)!);if(!(floor>0))throw Error('Missing positive measured donor fluorescence.');row(total,floor,LP_INFINITY);const m={position:p,forms,total,observed:raw[p]};allMeasurements.push(m);if(spectral){let t=0;for(let j=0;j<drafts.length;j++)if(p>drafts[j].positions.at(-1)!)t=j;const list=spectralMeasurements.get(t)||[];list.push(m);spectralMeasurements.set(t,list);}else localMeasurements.push(m);}
+ for(let p=firstMeasured;p<analysisEnd;p++){
+  const neighbor=phaseNeighbor(p,calibration.lag);
+  const spectral=!localReadCycles.has(p)&&(!calibration.lag||!localReadCycles.has(neighbor));
+  const phase=[[p,1-Math.abs(calibration.lag)],[neighbor,Math.abs(calibration.lag)]];
+  const forms=[0,1,2,3].map(dye=>sumTerms(phase.filter(([,w])=>w>0).map(([q,w])=>
+   (photons.get(q)||invariant(q))[dye].map(([i,v])=>[i,v*w] as LinearTerm))));
+  const total=sumTerms(forms);
+  const floor=Math.min(intensityFloor.get(p)!,intensityFloor.get(neighbor)??intensityFloor.get(p)!);
+  let measurement:MarginalMeasurement={position:p,forms,total,observed:raw[p]};
+  if(useMeasuredBounds){
+   const measuredTotal=absoluteBounds?.at(p);
+   const lower=Math.max(floor,measuredTotal?.[0]??0),upper=measuredTotal?.[1]??LP_INFINITY;
+   if(!Number.isFinite(floor)||floor<0||!measuredTotal||!(lower>1e-7)||lower>upper)
+    throw Error('The calibrated model cannot bound donor fluorescence at cycle '+(p+1)+'.');
+   row(total,lower,upper);
+   measurement={...measurement,measuredTotal};
+  }else{
+   if(!(floor>0)){
+    const message='Missing positive measured donor fluorescence.';
+    if(floor===0&&refs.length>1&&observation.intensity.yieldDiagnostic.status==='insufficient-unique-WT')
+     throw new UnresolvedDonorFluorescence(message);
+    throw Error(message);
+   }
+   row(total,floor,LP_INFINITY);
+  }
+  allMeasurements.push(measurement);
+  if(spectral){
+   let target=0;
+   for(let j=0;j<drafts.length;j++)if(p>drafts[j].positions.at(-1)!)target=j;
+   const list=spectralMeasurements.get(target)||[];
+   list.push(measurement);
+   spectralMeasurements.set(target,list);
+  }else localMeasurements.push(measurement);
+ }
+ if(useMeasuredBounds)uncertainEmission.tighten();
  photons.clear();intensityFloor.clear();
  const tolerance=simultaneousResidualLimit(noise,4*localMeasurements.length);for(const m of localMeasurements)for(let b=0;b<4;b++){row([...m.forms[b],...m.total.map(([i,w])=>[i,-w*(m.observed[b]-tolerance)]as LinearTerm)],0,LP_INFINITY);row([...m.forms[b],...m.total.map(([i,w])=>[i,-w*(m.observed[b]+tolerance)]as LinearTerm)],-LP_INFINITY,0);}
  // A regression confidence region uses all raw flank residuals. Unlike an
@@ -164,7 +289,7 @@ export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>voi
  const spectralColumns=new Set(program.quadratics.flatMap(q=>q.terms.flatMap(row=>row.map(([i])=>i))));
  program.localBlocks=[...blockColumns].sort((a,b)=>a[0]-b[0]).map(([,columns])=>[...columns].filter(i=>!spectralColumns.has(i)));
  program.originPricing={columns:allEdges.map(e=>e.mass),seed:allEdges.filter(e=>(e.target===0||lengths[e.target-1][e.reference].some(c=>c.size===e.incoming&&c.fraction>0))&&lengths[e.target][e.reference].some(c=>c.size===e.outgoing&&c.fraction>0)).map(e=>e.mass)};
- const phaseSeed=states.flatMap(hs=>hs.flatMap(g=>g.map(s=>({column:s.column,value:seed[s.column]}))));
+ const phaseSeed=states.flatMap((hs,t)=>hs.flatMap((g,h)=>g.map(s=>({column:s.column,value:phasePrior[t][h].find(c=>c.size===s.size)!.fraction}))));
  marginalModelDiagnostics.observe?.({program,refs,shares,targets:drafts,states,noise,phaseSeed,measurements:allMeasurements,spectralPositions:[...spectralMeasurements.values()].flatMap(list=>list.map(m=>m.position)),departures:allDepartures});
  tick('Fitting the shared global sequence-flow model');
  const solver=new MarginalLinearSolver(program,optimizer);let point:number[]=[],budget=0,representativeSelection:NonNullable<SangerAnalysisResult['diagnostics']>['representativeSelection'];
@@ -195,6 +320,8 @@ export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>voi
   marginalModelDiagnostics.primaryFit?.({point:fitted.x,value:fitted.value,lower:minimumLower,shadow,planes});
   point=fitted.x;for(const draft of drafts)draft.primaryPoint=point;budget=fitted.value+3*noise*Math.sqrt(4*drafts.reduce((n,d)=>n+d.positions.length,0));const budgetRow=program.rows.length;solver.addRow(allDepartures,0,budget);program.immutableRows=true;program.dualHint={shadow,budgetRow,planes};
   tick('Selecting parsimonious sequence-flow representative');const selected=selectMarginalRepresentative(program,point,drafts.flatMap(d=>d.groups.filter(g=>g.size!==0).flatMap(g=>g.mass)),optimizer,{substitutionOpportunities:drafts.reduce((n,d)=>n+d.positions.length,0)/drafts.length,noise,phaseSeed,states,shares,edges:allEdges});point=selected.point;representativeSelection=selected.summary;
+  if(useMeasuredBounds&&allMeasurements.some(m=>!(evaluate(m.total,fitted.x)>1e-7&&evaluate(m.total,point)>1e-7)))
+   throw Error('The fitted model has a cycle without positive donor fluorescence.');
   for(const measurement of allMeasurements){
    const denominator=evaluate(measurement.total,point);
    let positionError=0;
@@ -224,13 +351,13 @@ export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>voi
  }finally{solver.dispose();}
  tick('Preparing fitted results');
  const annotations=refs.map((r,h)=>({name:r.name,reference:r.input.sequence,cut:r.input.cut,cuts:r.input.cuts,direction:r.reverse?'reverse' as const:'forward' as const,share:shares[h],components:[],marginalGroups:groups.filter(g=>g.reference===r.name),estimable:true})),first=groups.filter(g=>g.target===1),components=Array.from(new Set(first.map(g=>g.size))).sort((a,b)=>a-b).map(size=>({size,fraction:first.filter(g=>g.size===size).reduce((n,g)=>n+g.fraction*shares[refs.findIndex(r=>r.name===g.reference)],0)})),netZero=components.find(c=>c.size===0)?.fraction||0,wtLower=first.filter(g=>g.size===0).reduce((n,g)=>n+(g.unmodifiedRange?.[0]||0)*shares[refs.findIndex(r=>r.name===g.reference)],0),inFrame=components.filter(c=>c.size!==0&&c.size%3===0).reduce((n,c)=>n+c.fraction,0),outOfFrame=components.filter(c=>c.size%3!==0).reduce((n,c)=>n+c.fraction,0);
- const rmse=Math.sqrt(squaredError/Math.max(1,signalRows)),cvRmse=Math.sqrt(heldOutError/Math.max(1,heldOutRows)),passesChecks=calibration.validationR2>=.8&&cvRmse<=Math.max(.005,3*noise);const aliases=observation.controlCalibration.aliasedReferences;
+ const rmse=Math.sqrt(squaredError/Math.max(1,signalRows));const aliases=observation.controlCalibration.aliasedReferences;
  annotations.forEach((annotation,h)=>annotation.estimable=passesChecks&&!aliases[h]);
  const warnings=['Fitted proportions and representative sequences. Select a group to calculate its uncertainty ranges.'];
  refs.forEach((ref,h)=>{
   if(aliases[h])warnings.push(ref.name+': The calibrated WT response matches another reference. Individual control abundance is unresolved.');
  });
  if(discordantPositions)warnings.push(discordantPositions+' fitted positions have high unexplained fluorescence.');
- const result:SangerAnalysisResult={marginalReport:'fitted-points',method:'pooled',referenceName:refs.length===1?refs[0].name:'Mixed amplicons',sampleName:input.sample.name,controlName:input.control.name,direction:'forward',cutPosition:Math.min(...refs.flatMap(r=>r.cuts)),alignmentIdentity:0,alignment:[],variants:[],synthetic:!!input.synthetic,plots:[plotTrace(input.control,refs[0].cuts[0]-observation.cr.trim,input.settings.window),plotTrace(input.sample,refs[0].cuts[0]-observation.sr.trim,input.settings.window)],annotations,marginalGroups:groups,exactAlternatives:[],warnings,diagnostics:{representativeSelection,discordantPositions,maxPositionRmse,optimization,referenceSignal:{frame:'control-normalized',robustDelta,controlShares:shares.slice(),fittedShares:shares.map((share,h)=>share*regionalResponse(h,initialization.center)/shares.reduce((sum,share,k)=>sum+share*regionalResponse(k,initialization.center),0)),responseScale:shares.map((_,h)=>regionalResponse(h,initialization.center)),drift:{center:initialization.center,span:initialization.span,parameters:initialization.parameters,trainingOnly:true}},representativeRefit,algorithmVersion:'sanger-marginals-v114-calibrated-yield',signalModel:'measured-control',requestedMaxIndel:input.settings.maxIndel,pipeline:{version:'v114-wt-calibration-uncertainty',observation:'measured-control',thresholdStage:'postprocess'},initialization:{status:'complete',candidates:groups.length},sampleCalibration:calibration,measuredValidation:{scope:'model-supported-spectrum',controlStart:quality.start,controlEnd:quality.end,fitStart:firstMeasured,fitEnd:analysisEnd,qualityAvailable:quality.qualityAvailable,noiseRmse:noise,noiseObservable:'integrated-photon-area',contrastNoiseRmse:Math.sqrt(observation.contrastNoise),predictionLimit:Math.max(.005,3*noise),crossValidatedRmse:cvRmse,crossValidatedR2:heldOutVariance?1-heldOutError/heldOutVariance:1,nullR2:0,meanPredictionGain:0,predictionGainSE:0,unresolvedFraction:0,editingSensitivity:[1-netZero,1-netZero]}},mixture:{components,wt:wtLower,indel:1-netZero,inFrame,outOfFrame,r2:signalVariance?1-squaredError/signalVariance:1,rmse,upstreamError:noise,bases:allMeasurements.length,fitStart:firstMeasured,fitEnd:analysisEnd,converged:true,passesChecks},pooled:{preflight:report,controlR2:calibration.validationR2,sampleTrim:observation.sr.trim,controlTrim:observation.cr.trim,amplicons:refs.map((r,h)=>({name:r.name,share:shares[h],wt:null,indel:null,inFrame:null,outOfFrame:null,components:groups.filter(g=>g.reference===r.name&&g.target===1).map(g=>({size:g.size,fraction:g.fraction}))}))}};
+ const result:SangerAnalysisResult={marginalReport:'fitted-points',method:'pooled',referenceName:refs.length===1?refs[0].name:'Mixed amplicons',sampleName:input.sample.name,controlName:input.control.name,direction:'forward',cutPosition:Math.min(...refs.flatMap(r=>r.cuts)),alignmentIdentity:0,alignment:[],variants:[],synthetic:!!input.synthetic,plots:[plotTrace(input.control,refs[0].cuts[0]-observation.cr.trim,input.settings.window),plotTrace(input.sample,refs[0].cuts[0]-observation.sr.trim,input.settings.window)],annotations,marginalGroups:groups,exactAlternatives:[],warnings,diagnostics:{representativeSelection,discordantPositions,maxPositionRmse,optimization,referenceSignal:{frame:'control-normalized',robustDelta,controlShares:observation.controlCalibration.shares.slice(),fittedShares:shares.map((share,h)=>share*regionalResponse(h,initialization.center)/shares.reduce((sum,share,k)=>sum+share*regionalResponse(k,initialization.center),0)),responseScale:shares.map((_,h)=>regionalResponse(h,initialization.center)),drift:{center:initialization.center,span:initialization.span,parameters:initialization.parameters,trainingOnly:true}},representativeRefit,algorithmVersion:'sanger-marginals-v114-calibrated-yield',signalModel:'measured-control',requestedMaxIndel:input.settings.maxIndel,pipeline:{version:'v114-wt-calibration-uncertainty',observation:'measured-control',thresholdStage:'postprocess'},initialization:{status:'complete',candidates:groups.length},sampleCalibration:calibration,measuredValidation:{scope:'model-supported-spectrum',controlStart:quality.start,controlEnd:quality.end,fitStart:firstMeasured,fitEnd:analysisEnd,qualityAvailable:quality.qualityAvailable,noiseRmse:noise,noiseObservable:'integrated-photon-area',contrastNoiseRmse:Math.sqrt(observation.contrastNoise),predictionLimit:Math.max(.005,3*noise),crossValidatedRmse:cvRmse,crossValidatedR2:heldOutVariance?1-heldOutError/heldOutVariance:1,nullR2:0,meanPredictionGain:0,predictionGainSE:0,unresolvedFraction:0,editingSensitivity:[1-netZero,1-netZero]}},mixture:{components,wt:wtLower,indel:1-netZero,inFrame,outOfFrame,r2:signalVariance?1-squaredError/signalVariance:1,rmse,upstreamError:noise,bases:allMeasurements.length,fitStart:firstMeasured,fitEnd:analysisEnd,converged:true,passesChecks},pooled:{preflight:report,controlR2:calibration.validationR2,sampleTrim:observation.sr.trim,controlTrim:observation.cr.trim,amplicons:refs.map((r,h)=>({name:r.name,share:shares[h],wt:null,indel:null,inFrame:null,outOfFrame:null,components:groups.filter(g=>g.reference===r.name&&g.target===1).map(g=>({size:g.size,fraction:g.fraction}))}))}};
  timings.push({stage,seconds:(performance.now()-last)/1000});result.stageTimings=timings;marginalSessions.set(result,{refs,shares,targets:drafts,optimizer,noise,budget,threshold:input.settings.indelThreshold??2,pages:new Map()});return result;
 }

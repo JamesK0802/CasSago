@@ -10,12 +10,12 @@ import type {SangerAnalysisSettings,SangerTrace} from '../../models/sanger-analy
 import type {Prepared,PathEdit} from './sanger-path-common';
 import {materialize} from './sanger-path-common';
 import {registerTrace} from './sanger-pooled';
-import {calibrateSignal,correctGain,integratedPeaks,contrastPeaks,mixPhase,phaseNeighbor,rawSignalScore,simplexFit,referenceBackgroundPeaks} from './sanger-signal';
+import {calibrateSignal,correctGain,integratedPeaks,contrastPeaks,mixPhase,phaseNeighbor,rawSignalScore,simplexFit,referenceBackgroundPeaks,gramCondition} from './sanger-signal';
 import {calibrateControlMixture} from './sanger-control-calibration';
 import {controlUsableRegion} from './sanger-usable-region';
 import {measuredLasso,measuredGramCache} from './sanger-measured-lasso';
 const bases='ACGT';
-export function prepareMeasuredObservation(refs:Prepared[],control:SangerTrace,sample:SangerTrace,settings:SangerAnalysisSettings,progress:(stage:string)=>void){
+export function prepareMeasuredObservation(refs:Prepared[],control:SangerTrace,sample:SangerTrace,settings:SangerAnalysisSettings,progress:(stage:string)=>void,fitSampleShares=false){
  progress('Registering measured fluorescence');
  const registered=refs.map(r=>({name:r.name,sequence:r.sequence,cut:Math.min(...r.cuts)})),cr=registerTrace(control,registered,settings,integratedPeaks(control,[0,0,0,0]).vectors),sr=registerTrace(sample,registered,settings,integratedPeaks(sample,[0,0,0,0]).vectors),first=Math.min(...refs.flatMap(r=>r.cuts)),last=Math.max(...refs.flatMap(r=>r.cuts)),quality=controlUsableRegion(control,cr.trim,first,last,settings.readStart,settings.readEnd);
  // The automatic display window is not a limit on available inference data.
@@ -33,7 +33,23 @@ export function prepareMeasuredObservation(refs:Prepared[],control:SangerTrace,s
  // integrated photons, so their predictive noise must be measured on the same
  // observable, using unedited prefix rows withheld from gain/transfer fitting.
  const noiseCalibration=calibrateSignal(sContrast,upstream,[cContrast]),noiseRaw=sContrast.map(v=>correctGain(v,noiseCalibration.gains)),calibrationNoise=upstream.reduce((sum,p)=>sum+noiseRaw[p].reduce((e,v,b)=>e+(v-mixPhase(cContrast[p],cContrast[phaseNeighbor(p,noiseCalibration.lag)]||[0,0,0,0],noiseCalibration.lag)[b])**2,0),0)/(4*upstream.length),counts=[...inputControlPeaks(control,quality,cr.trim),...inputControlPeaks(sample,quality,sr.trim)].filter(v=>v>0).sort((a,b)=>a-b),quantizationNoise=1/(6*Math.max(1,counts[Math.floor(counts.length/2)]||1)**2),contrastNoise=Math.max(calibrationNoise,quantizationNoise);
- const controlCalibration=calibrateControlMixture(sequences,controlPositions,c),{shares,means}=controlCalibration,intensity=measuredIntensityResponses(refs,shares,means,c,amplitudes,controlPositions,1/scale),transferByReference=referenceTransfer(intensity.responses,shares,sampleSignal.areas,training,sr.trim,scale,transfer);
+ const controlCalibration=calibrateControlMixture(sequences,controlPositions,c),{means}=controlCalibration;
+ let shares=controlCalibration.shares;
+ if(fitSampleShares&&sequences.length>1){
+  const design=(positions:number[])=>sequences.map(sequence=>positions.flatMap(p=>means[bases.indexOf(sequence[p])]??[0,0,0,0]));
+  const train=design(training),held=design(validation);
+  if(gramCondition(train).rank===shares.length&&gramCondition(held).rank===shares.length){
+   const proposal=calibrateControlMixture(sequences,training,raw).shares;
+   const observed=validation.flatMap(p=>raw[p]);
+   const error=(weights:number[])=>observed.reduce((sum,y,i)=>{
+    const predicted=weights.reduce((v,w,h)=>v+w*held[h][i],0);
+    return sum+(y-predicted)**2;
+   },0);
+   if(error(proposal)<error(shares))shares=proposal;
+  }
+ }
+ const intensity=measuredIntensityResponses(refs,controlCalibration.shares,means,c,amplitudes,controlPositions,1/scale),
+  transferByReference=referenceTransfer(intensity.responses,shares,sampleSignal.areas,training,sr.trim,scale,transfer);
  const referencePrefixError=validation.reduce((sum,p)=>{const predicted=[0,1,2,3].map(b=>refs.reduce((n,_,h)=>n+shares[h]*transferByReference.apply(h,p,intensity.responses[h][p])[b],0)),total=predicted.reduce((a,b)=>a+b,0);return sum+predicted.reduce((e,v,b)=>e+(v/Math.max(1e-30,total)-raw[p][b])**2,0);},0)/(4*validation.length),noise=Math.max(quantizationNoise,referencePrefixError),fitDelta=1.5*Math.sqrt(noise);
  return{cr,sr,quality,positions,c,s,raw,noise,means,calibration,shares,start,end,intensity,fitDelta,transferByReference,controlSignal,sampleSignal,noiseCalibration,contrastNoise,referencePrefixError,controlCalibration,trainingPositions:training,validationPositions:validation};
 }
