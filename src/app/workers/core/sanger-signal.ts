@@ -35,7 +35,7 @@ export function pairedReferencePeaks(control:SangerTrace,sample:SangerTrace,sequ
  const end=Math.min(...sequences.map(s=>s.length-2),control.peaks.length+controlTrim-2),known=Array.from({length:Math.max(0,end-Math.max(10,controlTrim+10))},(_,i)=>i+Math.max(10,controlTrim+10)),start=Math.max(10,sampleTrim+10),prefix=Array.from({length:Math.max(0,Math.min(firstCut-13,sample.peaks.length+sampleTrim-2)-start)},(_,i)=>i+start),c=referenceBackgroundPeaks(control,sequences,controlTrim,known),e=referenceBackgroundPeaks(sample,sequences,sampleTrim,prefix,3);
  if(c.backgroundSamples!.some(n=>n<8)||e.backgroundSamples!.some(n=>n<3))return{control:contrastPeaks(control),sample:contrastPeaks(sample),method:'contrast' as const};
  const quantized=fitQuantizedPeaks(control,sample,sequences,controlTrim,sampleTrim,firstCut,c.background!,e.background!,optimizer);
- if(quantized)return{control:{...c,vectors:quantized.control.vectors},sample:{...e,vectors:quantized.sample.vectors},method:'quantized-peak-shape' as const,calibration:quantized.calibration};
+ if(quantized)return{control:{...c,vectors:quantized.control.vectors},sample:{...e,vectors:quantized.sample.vectors,waveformFractions:quantized.sample.waveformFractions},method:'quantized-peak-shape' as const,calibration:quantized.calibration};
  return{control:c,sample:e,method:'reference-background' as const};
 }
 /** Per-cycle fluorescence contrast. Regress each dye on the summed peak shape,

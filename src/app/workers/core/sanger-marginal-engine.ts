@@ -14,7 +14,7 @@ import type {SangerAnalysisResult,SangerMarginalGroup,SangerJointEvent} from '..
 import type {SignalPathInput,Prepared} from './sanger-path-common';
 import {prepare} from './sanger-path-common';
 import {prepareMeasuredObservation} from './sanger-measured-mixture';
-import {mixPhase,phaseNeighbor} from './sanger-signal';
+import {mixPhase,pairedReferencePeaks,phaseNeighbor} from './sanger-signal';
 import {plotTrace} from './sanger-analysis';
 import type {SangerLinearOptimizer} from './sanger-discrete-phase';
 import {MarginalLinearSolver,LP_INFINITY,type MarginalProgram,type LinearTerm} from './sanger-marginal-lp';
@@ -319,7 +319,28 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
   }
   marginalModelDiagnostics.primaryFit?.({point:fitted.x,value:fitted.value,lower:minimumLower,shadow,planes});
   point=fitted.x;for(const draft of drafts)draft.primaryPoint=point;budget=fitted.value+3*noise*Math.sqrt(4*drafts.reduce((n,d)=>n+d.positions.length,0));const budgetRow=program.rows.length;solver.addRow(allDepartures,0,budget);program.immutableRows=true;program.dualHint={shadow,budgetRow,planes};
-  tick('Selecting parsimonious sequence-flow representative');const selected=selectMarginalRepresentative(program,point,drafts.flatMap(d=>d.groups.filter(g=>g.size!==0).flatMap(g=>g.mass)),optimizer,{substitutionOpportunities:drafts.reduce((n,d)=>n+d.positions.length,0)/drafts.length,noise,phaseSeed,states,shares,edges:allEdges});point=selected.point;representativeSelection=selected.summary;
+  // Waveform fractions resolve local base evidence when the independent flank
+  // fit supports an unshifted read. With length mixtures, aggregate dye
+  // amplitudes cannot identify which shifted family contributed them.
+  const zeroColumns=new Set(states.flatMap(hs=>hs.flatMap(h=>h.filter(state=>state.size===0).map(state=>state.column))));
+  const lengthDeparture=phaseSeed.reduce((sum,state)=>sum+(zeroColumns.has(state.column)?0:state.value),0);
+  const peakFit=calibration.lag===0&&lengthDeparture<=1e-7
+   ?pairedReferencePeaks(input.control,input.sample,refs.map(r=>r.sequence),
+     observation.cr.trim,observation.sr.trim,Math.min(...refs.flatMap(r=>r.cuts)),optimizer)
+   :undefined;
+  const measurementsForRepresentative=peakFit?.method==='quantized-peak-shape'
+   ?drafts.flatMap(draft=>draft.measurements?.flatMap(measured=>{
+     const p=measured.position;
+     const observed=peakFit.sample.waveformFractions[p-observation.sr.trim];
+     const control=peakFit.control.vectors[p-observation.cr.trim];
+     if(!observed||!control||!observed.some((value,b)=>Math.abs(value-control[b])>tolerance))return [];
+     const flows=draft.groups.map(group=>group.bases.get(p));
+     if(flows.some(flow=>!flow))return [];
+     const forms=Array.from({length:4},(_,b)=>sumTerms(flows.map(flow=>flow![b])));
+     return [{forms,total:sumTerms(forms),observed}];
+    })??[])
+   :[];
+  tick('Selecting parsimonious sequence-flow representative');const selected=selectMarginalRepresentative(program,point,drafts.flatMap(d=>d.groups.filter(g=>g.size!==0).flatMap(g=>g.mass)),optimizer,{substitutionOpportunities:drafts.reduce((n,d)=>n+d.positions.length,0)/drafts.length,noise,phaseSeed,states,shares,edges:allEdges,measurements:measurementsForRepresentative});point=selected.point;representativeSelection=selected.summary;
   if(useMeasuredBounds&&allMeasurements.some(m=>!(evaluate(m.total,fitted.x)>1e-7&&evaluate(m.total,point)>1e-7)))
    throw Error('The fitted model has a cycle without positive donor fluorescence.');
   for(const measurement of allMeasurements){
