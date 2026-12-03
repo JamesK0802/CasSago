@@ -1,0 +1,7 @@
+--- a/src/solver/core/kktsolvers/direct/quasidef/ldlsolvers/faer_ldl.rs
++++ b/src/solver/core/kktsolvers/direct/quasidef/ldlsolvers/faer_ldl.rs
+@@ -151 +151 @@
+-        let symbolic_cholesky = factorize_symbolic_cholesky(
++        let mut symbolic_cholesky = factorize_symbolic_cholesky(
+@@ -158,0 +159 @@
++        symbolic_cholesky.prepare_ldlt_updates();

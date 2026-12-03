@@ -1,2 +1,4 @@
 45c2a60e4f5cbd8d8ebb7a39b44d7f4c50866db2b149b631a087d83bea22cafb  clarabel/src/algebra/csc/matrix_math.rs
 cc1d00b89a2282aadbd19e51f422dc87b8f35a7733c239eaf8053b3573025259  gemm-f64/src/microkernel.rs
+d948af282fb3b414f93210a2c5600f0671273f6470a8266fb82f85e42486a0a2  faer/src/sparse/linalg/cholesky.rs
+08d75a2e5fa284d45548144bbb656bc8414865a9fd6b9094f0b4afeef3bad14d  clarabel/src/solver/core/kktsolvers/direct/quasidef/ldlsolvers/faer_ldl.rs

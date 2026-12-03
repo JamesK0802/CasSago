@@ -1,0 +1,135 @@
+--- a/src/sparse/linalg/cholesky.rs
++++ b/src/sparse/linalg/cholesky.rs
+@@ -1538,0 +1539,6 @@
++	#[derive(Debug)]
++	struct LdltUpdates<I> {
++		starts: alloc::vec::Vec<usize>,
++		entries: alloc::vec::Vec<[I; 3]>,
++	}
++
+@@ -1552,0 +1559 @@
++		ldlt_updates: Option<LdltUpdates<I>>,
+@@ -1555,0 +1563,56 @@
++		pub(crate) fn prepare_ldlt_updates(&mut self) {
++			self.ldlt_updates = self.try_ldlt_updates();
++		}
++
++		fn try_ldlt_updates(&self) -> Option<LdltUpdates<I>> {
++			if self.nnz_per_super.is_some() {
++				return None;
++			}
++			let n_supernodes = self.n_supernodes();
++			let mut owner = try_zeroed::<I>(self.nrows()).ok()?;
++			for s in 0..n_supernodes {
++				owner[self.supernode_begin[s].zx()..self.supernode_begin[s + 1].zx()].fill(I::truncate(s));
++			}
++			// A descendant contributes to exactly the blocks containing its
++			// trailing rows. Visit the descendants in the original postorder.
++			let enumerate = |add: &mut dyn FnMut(usize, [I; 3])| -> Option<()> {
++				for &d in &self.supernode_postorder {
++					let d_index = d.zx();
++					let from = self.col_ptr_for_row_idx[d_index].zx();
++					let to = self.col_ptr_for_row_idx[d_index + 1].zx();
++					let rows = &self.row_idx[from..to];
++					let mut first = 0;
++					while first < rows.len() {
++						let s = owner[rows[first].zx()].zx();
++						let s_post = self.supernode_postorder_inv[s].zx();
++						let d_post = self.supernode_postorder_inv[d_index].zx();
++						if d_post >= s_post || d_post < s_post - self.descendant_count[s].zx() {
++							return None;
++						}
++						let mut last = first + 1;
++						while last < rows.len() && owner[rows[last].zx()].zx() == s {
++							last += 1;
++						}
++						add(s, [d, I::truncate(first), I::truncate(last - first)]);
++						first = last;
++					}
++				}
++				Some(())
++			};
++			let mut starts = try_zeroed::<usize>(n_supernodes + 1).ok()?;
++			enumerate(&mut |s, _| starts[s + 1] += 1)?;
++			for s in 0..n_supernodes {
++				starts[s + 1] += starts[s];
++			}
++			let mut entries = alloc::vec::Vec::new();
++			entries.try_reserve_exact(starts[n_supernodes]).ok()?;
++			entries.resize(starts[n_supernodes], [I::truncate(0); 3]);
++			let mut cursors = try_zeroed::<usize>(n_supernodes).ok()?;
++			cursors.copy_from_slice(&starts[..n_supernodes]);
++			enumerate(&mut |s, entry| {
++				entries[cursors[s]] = entry;
++				cursors[s] += 1;
++			})?;
++			Some(LdltUpdates { starts, entries })
++		}
++
+@@ -1640,0 +1704 @@
++			self.ldlt_updates = None;
+@@ -1826,0 +1891,11 @@
++				if size == 1 && k == 1 && try_const! { T::IS_NATIVE_F64 } {
++					// The 1×1 unit top is the identity. The trailing product
++					// has one term, including the replace accumulator's zero.
++					let scale = x.read(s.start(), 0) * one::<T>();
++					for (idx, &row) in s.pattern().iter().enumerate() {
++						let row = row.zx();
++						let value = Ls.read(idx + 1, 0) * scale + zero::<T>();
++						x.write(row, 0, x.read(row, 0) - value);
++					}
++					continue;
++				}
+@@ -1843,3 +1918,4 @@
+-				let s = self.supernode(s);
+-				let size = s.matrix.ncols();
+-				let Ds = s.matrix.diagonal().column_vector();
++				let start = symbolic.supernode_begin[s].zx();
++				let size = symbolic.supernode_begin[s + 1].zx() - start;
++				let offset = symbolic.col_ptr_for_val[s].zx();
++				let diagonal_stride = size + symbolic.col_ptr_for_row_idx[s + 1].zx() - symbolic.col_ptr_for_row_idx[s].zx() + 1;
+@@ -1848,2 +1924,2 @@
+-						let d_inv = recip(real(Ds.read(idx)));
+-						let i = idx + s.start();
++						let d_inv = recip(real(self.values[offset + idx * diagonal_stride]));
++						let i = idx + start;
+@@ -2342,0 +2419 @@
++			ldlt_updates: None,
+@@ -2737,0 +2815 @@
++			ldlt_updates: None,
+@@ -3140,2 +3218,4 @@
+-			for d in &post[s_postordered - desc_count..s_postordered] {
+-				let d = d.zx();
++			let descendants = &post[s_postordered - desc_count..s_postordered];
++			let planned = symbolic.ldlt_updates.as_ref().map(|plan| &plan.entries[plan.starts[s]..plan.starts[s + 1]]);
++			for index in 0..planned.map_or(descendants.len(), |entries| entries.len()) {
++				let d = planned.map_or_else(|| descendants[index].zx(), |entries| entries[index][0].zx());
+@@ -3149,0 +3230,13 @@
++				let (d_pattern_start, d_pattern_mid_len) = if let Some(entries) = planned {
++					(entries[index][1].zx(), entries[index][2].zx())
++				} else {
++					let first = d_pattern.partition_point(partition_fn(s_start));
++					(first, d_pattern[first..].partition_point(partition_fn(s_end)))
++				};
++				// No descendant column touches this block. Both products and
++				// their scatter loops would have zero output columns.
++				if d_pattern_mid_len == 0 {
++					continue;
++				}
++				let d_pattern_mid = d_pattern_start + d_pattern_mid_len;
++
+@@ -3152 +3244,0 @@
+-
+@@ -3154,4 +3245,0 @@
+-
+-				let d_pattern_start = d_pattern.partition_point(partition_fn(s_start));
+-				let d_pattern_mid_len = d_pattern[d_pattern_start..].partition_point(partition_fn(s_end));
+-				let d_pattern_mid = d_pattern_start + d_pattern_mid_len;
+@@ -3593,0 +3682,7 @@
++	/// Precompute the exact descendant update order for repeated supernodal LDL factorizations.
++	pub fn prepare_ldlt_updates(&mut self) {
++		if let SymbolicCholeskyRaw::Supernodal(symbolic) = &mut self.raw {
++			symbolic.prepare_ldlt_updates();
++		}
++	}
++
