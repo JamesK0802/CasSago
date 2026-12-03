@@ -24,15 +24,35 @@ export function prepareMeasuredObservation(refs:Prepared[],control:SangerTrace,s
  const align=(v:number[][],trim:number)=>Array.from({length:v.length+trim},(_,p)=>v[p-trim]||[0,0,0,0]),cContrast=align(contrastPeaks(control).vectors,cr.trim),sContrast=align(contrastPeaks(sample).vectors,sr.trim),end=Math.min(quality.end,sContrast.length-2,...refs.map(r=>r.sequence.length-settings.maxIndel*r.cuts.length)),start=Math.max(quality.start,first-15),positions=Array.from({length:Math.max(0,end-start)},(_,i)=>start+i);
  if(positions.length<25)throw Error('Insufficient reliable downstream measurements for the requested targets.');
  progress('Calibrating the shared observation model');
- const upstreamStart=Math.max(quality.start+10,cr.trim+10,sr.trim+10),calibrationGuard=Math.max(45,(settings.maxDeletion??settings.maxIndel)+3),upstream=Array.from({length:Math.max(0,first-calibrationGuard-upstreamStart)},(_,i)=>upstreamStart+i);if(upstream.length<40)throw Error('Insufficient reliable upstream calibration outside the modeled edit/substitution window.');
- const controlEnd=Math.min(quality.end,...refs.map(r=>r.sequence.length)),controlPositions=Array.from({length:Math.max(0,controlEnd-quality.start)},(_,i)=>quality.start+i),sequences=refs.map(r=>r.sequence),cBackground=referenceBackgroundPeaks(control,sequences,cr.trim,upstream).background!,sBackground=referenceBackgroundPeaks(sample,sequences,sr.trim,upstream).background!,controlSignal=cycleFluorescence(control,cBackground),sampleSignal=cycleFluorescence(sample,sBackground),c=align(controlSignal.vectors,cr.trim),s=align(sampleSignal.vectors,sr.trim),training=upstream.filter((_,i)=>i%3!==0),validation=upstream.filter((_,i)=>i%3===0),transfer=amplitudeTransfer(controlSignal,sampleSignal,training,cr.trim,sr.trim),gains=transfer.gains,raw=s.map(v=>correctGain(v,gains)),heights=controlSignal.strength.filter(v=>v>0).sort((a,b)=>a-b),scale=heights[Math.floor(heights.length/2)]||1,amplitudes=Array.from({length:c.length},(_,p)=>(controlSignal.strength[p-cr.trim]||0)/scale);
+ const calibrationGuard=Math.max(45,(settings.maxDeletion??settings.maxIndel)+3),upstreamEnd=first-calibrationGuard;
+ const traceGuard=Math.max(cr.trim+10,sr.trim+10);
+ const preferredStart=Math.max(quality.start+10,traceGuard),qualifiedStart=Math.max(quality.start,traceGuard);
+ const requiredUpstream=40,canRecover=quality.qualityAvailable&&upstreamEnd-preferredStart<requiredUpstream&&
+  upstreamEnd-qualifiedStart>=requiredUpstream;
+ const upstreamStart=canRecover?upstreamEnd-requiredUpstream:preferredStart;
+ const upstream=Array.from({length:Math.max(0,upstreamEnd-upstreamStart)},(_,i)=>upstreamStart+i);
+ const calibrationError='Insufficient reliable upstream calibration outside the modeled edit/substitution window.';
+ if(upstream.length<requiredUpstream)throw Error(calibrationError);
+ // The registered trace guard and edit exclusion remain in force. If the
+ // existing WT quality interval has enough observations, use the extra
+ // cycles only to check upstream coverage. Keep the transfer, background and
+ // uncertainty estimates on the original prefix and its holdout partition.
+ const originalPrefix=canRecover?upstream.filter(p=>p>=preferredStart):upstream;
+ const training=originalPrefix.filter((_,i)=>i%3!==0);
+ const recovered=canRecover?upstream.filter(p=>p<preferredStart):[];
+ const validation=originalPrefix.filter((_,i)=>i%3===0);
+ const controlEnd=Math.min(quality.end,...refs.map(r=>r.sequence.length)),controlPositions=Array.from({length:Math.max(0,controlEnd-quality.start)},(_,i)=>quality.start+i),sequences=refs.map(r=>r.sequence),cBackground=referenceBackgroundPeaks(control,sequences,cr.trim,originalPrefix).background!,sBackground=referenceBackgroundPeaks(sample,sequences,sr.trim,originalPrefix).background!,controlSignal=cycleFluorescence(control,cBackground),sampleSignal=cycleFluorescence(sample,sBackground),c=align(controlSignal.vectors,cr.trim),s=align(sampleSignal.vectors,sr.trim),transfer=amplitudeTransfer(controlSignal,sampleSignal,training,cr.trim,sr.trim),gains=transfer.gains,raw=s.map(v=>correctGain(v,gains)),heights=controlSignal.strength.filter(v=>v>0).sort((a,b)=>a-b),scale=heights[Math.floor(heights.length/2)]||1,amplitudes=Array.from({length:c.length},(_,p)=>(controlSignal.strength[p-cr.trim]||0)/scale);
  const expected=(p:number,lag:number)=>{const q=phaseNeighbor(p,lag),values=[0,1,2,3].map(b=>(1-Math.abs(lag))*amplitudes[p]*(c[p]?.[b]||0)+Math.abs(lag)*(amplitudes[q]||0)*(c[q]?.[b]||0)),total=values.reduce((n,v)=>n+v,0);return values.map(v=>total?v/total:0);},error=(rows:number[],lag:number,corrected=true)=>rows.reduce((n,p)=>{const pred=expected(p,lag),y=corrected?raw[p]:s[p];return n+y.reduce((n,v,b)=>n+(v-pred[b])**2,0);},0);
  let lag=0,minimum=error(training,0);for(let k=-8;k<=8;k++){const l=k*.025,e=error(training,l);if(e<minimum-1e-12){lag=l;minimum=e;}}
  const variance=validation.reduce((n,p)=>n+raw[p].reduce((n,v)=>n+(v-.25)**2,0),0),rawVariance=validation.reduce((n,p)=>n+s[p].reduce((n,v)=>n+(v-.25)**2,0),0),calibration={gains,lag,used:Math.abs(lag)>0||gains.some(v=>Math.abs(v-1)>1e-8),trainingBases:training.length,validationBases:validation.length,rawValidationR2:rawVariance?1-error(validation,0,false)/rawVariance:1,validationR2:variance?1-error(validation,lag)/variance:1,weights:[1]};
+ if(canRecover){
+  const recoveredVariance=recovered.reduce((sum,p)=>sum+raw[p].reduce((s,v)=>s+(v-.25)**2,0),0);
+  if(!(recoveredVariance>0&&1-error(recovered,lag)/recoveredVariance>=.8))throw Error(calibrationError);
+ }
  // Keep peak-contrast noise as a diagnostic. The inference measurements are
  // integrated photons, so their predictive noise must be measured on the same
  // observable, using unedited prefix rows withheld from gain/transfer fitting.
- const noiseCalibration=calibrateSignal(sContrast,upstream,[cContrast]),noiseRaw=sContrast.map(v=>correctGain(v,noiseCalibration.gains)),calibrationNoise=upstream.reduce((sum,p)=>sum+noiseRaw[p].reduce((e,v,b)=>e+(v-mixPhase(cContrast[p],cContrast[phaseNeighbor(p,noiseCalibration.lag)]||[0,0,0,0],noiseCalibration.lag)[b])**2,0),0)/(4*upstream.length),counts=[...inputControlPeaks(control,quality,cr.trim),...inputControlPeaks(sample,quality,sr.trim)].filter(v=>v>0).sort((a,b)=>a-b),quantizationNoise=1/(6*Math.max(1,counts[Math.floor(counts.length/2)]||1)**2),contrastNoise=Math.max(calibrationNoise,quantizationNoise);
+ const noiseCalibration=calibrateSignal(sContrast,originalPrefix,[cContrast]),noiseRaw=sContrast.map(v=>correctGain(v,noiseCalibration.gains)),calibrationNoise=originalPrefix.reduce((sum,p)=>sum+noiseRaw[p].reduce((e,v,b)=>e+(v-mixPhase(cContrast[p],cContrast[phaseNeighbor(p,noiseCalibration.lag)]||[0,0,0,0],noiseCalibration.lag)[b])**2,0),0)/(4*originalPrefix.length),counts=[...inputControlPeaks(control,quality,cr.trim),...inputControlPeaks(sample,quality,sr.trim)].filter(v=>v>0).sort((a,b)=>a-b),quantizationNoise=1/(6*Math.max(1,counts[Math.floor(counts.length/2)]||1)**2),contrastNoise=Math.max(calibrationNoise,quantizationNoise);
  const controlCalibration=calibrateControlMixture(sequences,controlPositions,c),{means}=controlCalibration;
  let shares=controlCalibration.shares;
  if(fitSampleShares&&sequences.length>1){
