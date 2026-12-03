@@ -1,0 +1,8 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -103,2 +102,0 @@
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d950c870fad4feed732bc3f7da489d223ba3911eac0522e6512eed7e659cfafe"
+@@ -489,2 +486,0 @@
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "35b2a4f76ce4b8b16eadc11ccf2e083252d8237c1b589558a49b0183545015bd"

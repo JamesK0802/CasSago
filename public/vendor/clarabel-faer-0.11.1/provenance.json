@@ -9,13 +9,19 @@
   "changes": [
     "Return complete finite primal/dual witnesses under every termination status; host independently verifies original constraints and global optimality.",
     "FAER sparse linear algebra.",
-    "WASM32 faer-traits integer index compatibility patch."
+    "WASM32 faer-traits integer index compatibility patch.",
+    "Clarabel symmetric sparse multiplication accumulates the current column locally with the original arithmetic order.",
+    "Use two SIMD lanes for the two independent rows of the existing wasm32 2x4 GEMM tile. Each result preserves its scalar operation order."
   ],
   "files": {
     "clarabel.mjs": "a8c30b2668bdfd8d95ef14edcc78626d7e0f6cdcb45aadddc139fbde89f6be1f",
-    "clarabel_wasm_bg.wasm": "6793035311814fdf2954c8a0eab0e28911735b5908dedbd5014376706ccda7b5",
+    "clarabel_wasm_bg.wasm": "b7c9735ef2777cc81b6814a0a3f347658cf1c70ac35c803c063fa6e16e555575",
     "LICENSE.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
   },
   "runtimeGlueChange": "Allow the analysis worker to release the linear memory after a request and lazily instantiate the same compiled module on the next solve.",
-  "releaseOptLevel": 3
+  "releaseOptLevel": 3,
+  "sourcePatches": [
+    "tools/clarabel-wasm/clarabel-symv.patch",
+    "tools/clarabel-wasm/gemm-f64-same-tile-simd.patch"
+  ]
 }

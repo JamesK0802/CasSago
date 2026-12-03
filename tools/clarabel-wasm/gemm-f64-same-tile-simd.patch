@@ -1,0 +1,42 @@
+--- a/src/microkernel.rs
++++ b/src/microkernel.rs
+@@ -49,0 +50 @@
++        #[cfg(not(target_arch = "wasm32"))]
+@@ -50,0 +52,37 @@
++
++        #[cfg(target_arch = "wasm32")]
++        use matching_tile::x2x4;
++
++        #[cfg(target_arch = "wasm32")]
++        mod matching_tile {
++            use super::{scalar_add, scalar_mul, scalar_mul_add, T};
++            use core::{arch::wasm32::{f64x2_add,f64x2_mul,f64x2_splat}, mem::transmute};
++
++            const N: usize = 2;
++            type Pack = [T; N];
++
++            #[inline(always)]
++            unsafe fn splat(value: T) -> Pack {
++                transmute(f64x2_splat(value))
++            }
++
++            #[inline(always)]
++            unsafe fn mul(lhs: Pack, rhs: Pack) -> Pack {
++                transmute(f64x2_mul(transmute(lhs), transmute(rhs)))
++            }
++
++            #[inline(always)]
++            unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
++                transmute(f64x2_add(transmute(lhs), transmute(rhs)))
++            }
++
++            #[inline(always)]
++            unsafe fn mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
++                add(mul(a, b), c)
++            }
++
++            // One vector holds the two independent rows of the same original
++            // scalar tile. Inner-dimension order and the separate multiply
++            // and add stay unchanged.
++            microkernel!(["simd128"], 2, x2x4, 1, 4);
++        }

@@ -1,0 +1,19 @@
+--- a/src/algebra/csc/matrix_math.rs
++++ b/src/algebra/csc/matrix_math.rs
+@@ -198,0 +199,3 @@
++            // Keep the current column's output in a register. Each column
++            // and coefficient contributes in the original floating-point order.
++            let mut ycol = *y.get_unchecked(col);
+@@ -200,4 +203,6 @@
+-                *y.get_unchecked_mut(row) += a * Aij * xcol;
+-                if row != col {
+-                    //don't double up on the diagonal
+-                    *y.get_unchecked_mut(col) += a * Aij * (*x.get_unchecked(row));
++                let scaled = a * Aij;
++                if row == col {
++                    ycol += scaled * xcol;
++                } else {
++                    *y.get_unchecked_mut(row) += scaled * xcol;
++                    ycol += scaled * (*x.get_unchecked(row));
+@@ -205,0 +211 @@
++            *y.get_unchecked_mut(col) = ycol;

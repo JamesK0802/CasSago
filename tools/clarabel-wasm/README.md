@@ -9,12 +9,11 @@ The vendored `faer-traits` 0.21.5 includes only the attached WASM32 index compat
 Build with Rust 1.100.0, the wasm32-unknown-unknown target, and wasm-bindgen-cli 0.2.106:
 
 ```sh
-cargo build --target wasm32-unknown-unknown --release --locked
-wasm-bindgen --target web --out-name clarabel_wasm --out-dir pkg target/wasm32-unknown-unknown/release/clarabel_wasm.wasm
-cp pkg/clarabel_wasm.js ../../public/vendor/clarabel-faer-0.11.1/clarabel.mjs
-cp pkg/clarabel_wasm_bg.wasm ../../public/vendor/clarabel-faer-0.11.1/
+cargo fetch --target wasm32-unknown-unknown --locked
+./build-patched.sh pkg
+cp pkg/wasm/clarabel_wasm_bg.wasm ../../public/vendor/clarabel-faer-0.11.1/
 ```
 
-Cargo.lock pins all dependencies. The release profile uses optimization level 3. The public vendor directory records artifact SHA-256 hashes and dependency licenses. Preserve the original cvxjs Apache license and dependency notices when rebuilding. The older vendor directory remains for archived regression tests.
+The build script applies the checked-in sparse matrix-vector and same-tile WASM SIMD patches to copies of the pinned Clarabel and GEMM crates and builds with the patched lock file. Use the same absolute staging path to reproduce the binary hash. Keep the existing browser glue, which includes solver memory release support. Cargo.lock pins all dependencies. The release profile uses optimization level 3. The public vendor directory records artifact SHA-256 hashes and dependency licenses. Preserve the original cvxjs Apache license and dependency notices when rebuilding. The older vendor directory remains for archived regression tests.
 
 Node or native development benchmarks are not browser UI timings. Performance and numerical certification must be checked independently in the browser.
