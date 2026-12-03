@@ -1,7 +1,7 @@
 import type {SangerLinearOptimizer} from './sanger-discrete-phase';
 import {incrementPrior} from './sanger-increment-prior';
 import {MarginalLinearSolver,OptimizationPending,validMarginalSolution,type MarginalProgram,type LinearTerm} from './sanger-marginal-lp';
-interface RepresentativeContext {measurements:{forms:LinearTerm[][];total:LinearTerm[];observed:number[]}[];substitutionOpportunities:number;noise:number;phaseSeed:{column:number;value:number}[];states:{size:number;column:number}[][][];shares:number[];edges:Parameters<typeof incrementPrior>[0]}
+interface RepresentativeContext {phaseNoise?:ReadonlyMap<number,number>;measurements:{forms:LinearTerm[][];total:LinearTerm[];observed:number[]}[];substitutionOpportunities:number;noise:number;phaseSeed:{column:number;value:number}[];states:{size:number;column:number}[][][];shares:number[];edges:Parameters<typeof incrementPrior>[0]}
 /** One representative convention for all inputs. Preserve independently
  * measured phase estimates while penalizing variant mass at the measured
  * noise scale. A soft increment prior resolves otherwise unconstrained
@@ -13,7 +13,7 @@ export function selectMarginalRepresentative(program:MarginalProgram,point:numbe
  const terms=representativeBurden(program,edited,context.substitutionOpportunities),cost=program.cost.map(()=>0);for(const[i,w]of terms)cost[i]=w;const p:MarginalProgram={...program,upper:program.upper.slice(),cost,rows:program.rows.slice(),localBlocks:undefined},constant=p.upper.length,scale=1/Math.sqrt(2*context.noise);p.upper.push(1);p.cost.push(0);p.rows.push({terms:[[constant,1]],lower:1,upper:1});const phaseShares=new Map(context.states.flatMap(hs=>hs.flatMap((states,h)=>states.map(s=>[s.column,context.shares[h]]as const))));
  // Linear variant mass scales with reference share. Normalize squared phase
  // deviations by the same share so dilution cannot amplify shrinkage.
- p.quadraticCost=context.phaseSeed.map(s=>{const share=phaseShares.get(s.column);if(share===undefined||!Number.isFinite(share)||share<0)throw Error('Missing valid reference share for a phase state.');const weight=share>0?scale/Math.sqrt(share):0;return[[s.column,weight],[constant,-s.value*weight]];});
+ p.quadraticCost=context.phaseSeed.map(s=>{const share=phaseShares.get(s.column);if(share===undefined||!Number.isFinite(share)||share<0)throw Error('Missing valid reference share for a phase state.');const coordinateNoise=context.phaseNoise?.get(s.column);const weight=share>0?(coordinateNoise===undefined?scale:1/Math.sqrt(2*coordinateNoise))/Math.sqrt(share):0;return[[s.column,weight],[constant,-s.value*weight]];});
  const prior=incrementPrior(context.edges,context.states,context.phaseSeed,context.shares,p.upper.length,context.noise);p.upper.push(...prior.upper);p.cost.push(...prior.upper.map(()=>0));p.rows.push(...prior.rows);p.quadraticCost.push(...prior.forms.map(form=>form.map(([i,w])=>[i,w*scale]as LinearTerm)));
  // The fixed denominator keeps the calibrated waveform loss convex.
  const measurementScale=Math.sqrt(8*context.substitutionOpportunities);

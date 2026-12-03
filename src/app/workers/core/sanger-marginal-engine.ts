@@ -1,3 +1,4 @@
+import {fitGroupedIntensities} from './sanger-grouped-mixture';
 import {measuredPhotonBounds} from './sanger-measured-photon-bounds';
 import {emissionUncertainty} from './sanger-emission-uncertainty';
 import {calibrateRegionalResponse} from './sanger-regional-calibration';
@@ -27,7 +28,7 @@ export interface MarginalReportTarget extends MarginalTargetState {qs:number[];s
 export interface MarginalSession {refs:Prepared[];shares:number[];targets:MarginalReportTarget[];noise:number;budget:number;threshold:number;optimizer:SangerLinearOptimizer;pages:Map<string,unknown>}
 export const marginalSessions=new WeakMap<SangerAnalysisResult,MarginalSession>();
 /** Optional scientific diagnostics; no truth or inference policy is supplied. */
-export const marginalModelDiagnostics:{observe?:(model:{program:MarginalProgram;refs:Prepared[];shares:number[];targets:MarginalTargetState[];states:{size:number;column:number}[][][];noise:number;phaseSeed:{column:number;value:number}[];measurements:MarginalMeasurement[];spectralPositions:number[];departures:LinearTerm[]})=>void;primaryFit?:(proof:{point:number[];value:number;lower:number|undefined;shadow:number[];planes:{terms:LinearTerm[];upper:number}[]})=>void}={};
+export const marginalModelDiagnostics:{observe?:(model:{program:MarginalProgram;refs:Prepared[];shares:number[];targets:MarginalTargetState[];states:{size:number;column:number}[][][];noise:number;phaseSeed:{column:number;value:number}[];representativePhaseSeed?:{column:number;value:number}[];measurements:MarginalMeasurement[];spectralPositions:number[];departures:LinearTerm[]})=>void;primaryFit?:(proof:{point:number[];value:number;lower:number|undefined;shadow:number[];planes:{terms:LinearTerm[];upper:number}[]})=>void}={};
 const evaluate=(terms:LinearTerm[],x:number[])=>terms.reduce((n,[i,w])=>n+w*x[i],0);
 const sumTerms=(lists:LinearTerm[][])=>{const m=new Map<number,number>();for(const list of lists)for(const[i,w]of list)m.set(i,(m.get(i)||0)+w);return[...m].filter(([,w])=>Math.abs(w)>1e-14)as LinearTerm[];};
 const identical=(a:LinearTerm[],b:LinearTerm[])=>{const x=new Map(a),y=new Map(b);return x.size===y.size&&[...x].every(([i,v])=>y.get(i)===v);};
@@ -290,7 +291,48 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
  program.localBlocks=[...blockColumns].sort((a,b)=>a[0]-b[0]).map(([,columns])=>[...columns].filter(i=>!spectralColumns.has(i)));
  program.originPricing={columns:allEdges.map(e=>e.mass),seed:allEdges.filter(e=>(e.target===0||lengths[e.target-1][e.reference].some(c=>c.size===e.incoming&&c.fraction>0))&&lengths[e.target][e.reference].some(c=>c.size===e.outgoing&&c.fraction>0)).map(e=>e.mass)};
  const phaseSeed=states.flatMap((hs,t)=>hs.flatMap((g,h)=>g.map(s=>({column:s.column,value:phasePrior[t][h].find(c=>c.size===s.size)!.fraction}))));
- marginalModelDiagnostics.observe?.({program,refs,shares,targets:drafts,states,noise,phaseSeed,measurements:allMeasurements,spectralPositions:[...spectralMeasurements.values()].flatMap(list=>list.map(m=>m.position)),departures:allDepartures});
+ let representativePhaseSeed=phaseSeed;
+ const heldFlankBlocks=flankPositions.map(positions=>new Set(positions.filter(p=>Math.floor(p/5)%3===2).map(p=>Math.floor(p/5))).size);
+ // A pooled WT dye kernel includes per-cycle redistribution inferred from
+ // all co-migrating references. Shrink such a kernel only if the downstream
+ // held-out photon spectra independently predict better with the new prior.
+ if(!useMeasuredBounds&&refs.length>1&&phasePrior===initialization.lengths&&
+    observation.referencePrefixError>observation.quantizationNoise&&heldFlankBlocks.every(blocks=>blocks>=2)){
+  const padding=observation.quantizationNoise;
+  const score=(fit:typeof initialization)=>flankPositions.map((ps,t)=>ps.reduce((sum,p,i)=>{
+   if(Math.floor(p/5)%3!==2)return sum;
+   return sum+raw[p].reduce((e,y,b)=>e+(y-fit.trainingPredictions[t][4*i+b])**2,0);
+  },0));
+  const baselineScore=score(initialization);
+  let best=initialization,bestError=baselineScore.reduce((a,b)=>a+b,0);
+  for(const [kernelWeight,contextWeight] of [[0.5,0],[0,0],[1,0.5],[1,1],[0.5,0.5]]){
+   const response=(h:number,size:number,p:number)=>{
+    const donor=p-size,base=DNA.indexOf(refs[h].sequence[donor]);
+    const levels=emissions[h][donor];
+    if(base<0||!levels?.some(v=>v>0))return observation.transferByReference.apply(h,p,emissionMeans[h][base]||[0,0,0,0]).map(v=>v*cycleEnvelope(h,p));
+    const total=levels.reduce((a,b)=>a+b,0),context=observation.intensity.contextYield(h,donor);
+    const amplitude=((1-contextWeight)*total+contextWeight*context)*cycleEnvelope(h,p)/cycleEnvelope(h,donor);
+    return observation.transferByReference.apply(h,p,levels.map((v,b)=>amplitude*(kernelWeight*v/total+(1-kernelWeight)*observation.means[base][b])));
+   };
+   const column=(h:number,size:number,p:number)=>mixPhase(response(h,size,p),response(h,size,phaseNeighbor(p,calibration.lag)),calibration.lag);
+   const candidate=flowWindows.map((w,t)=>({...w,classes:w.classes.map(c=>({...c,
+    column:flankPositions[t].flatMap(p=>column(c.reference,c.size,p)),
+   }))}));
+   try{
+    const fit=calibrateRegionalResponse(candidate,flankPositions,shares,robustDelta,{
+     positions:observation.trainingPositions,
+     columns:refs.map((_,h)=>observation.trainingPositions.flatMap(p=>column(h,0,p))),
+     observed:observation.trainingPositions.flatMap(p=>raw[p]),
+    });
+    const errors=score(fit),total=errors.reduce((a,b)=>a+b,0);
+    if(errors.every((error,t)=>error+padding<baselineScore[t])&&total<bestError){best=fit;bestError=total;}
+   }catch{/* A failed optical proposal leaves the calibrated prior in place. */}
+  }
+  if(best!==initialization)representativePhaseSeed=states.flatMap((gs,t)=>gs.flatMap((g,h)=>g.map(s=>({
+   column:s.column,value:best.lengths[t][h].find(v=>v.size===s.size)!.fraction,
+  }))));
+ }
+ marginalModelDiagnostics.observe?.({program,refs,shares,targets:drafts,states,noise,phaseSeed,representativePhaseSeed,measurements:allMeasurements,spectralPositions:[...spectralMeasurements.values()].flatMap(list=>list.map(m=>m.position)),departures:allDepartures});
  tick('Fitting the shared global sequence-flow model');
  const solver=new MarginalLinearSolver(program,optimizer);let point:number[]=[],budget=0,representativeSelection:NonNullable<SangerAnalysisResult['diagnostics']>['representativeSelection'];
  try{
@@ -340,7 +382,46 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
      return [{forms,total:sumTerms(forms),observed}];
     })??[])
    :[];
-  tick('Selecting parsimonious sequence-flow representative');const selected=selectMarginalRepresentative(program,point,drafts.flatMap(d=>d.groups.filter(g=>g.size!==0).flatMap(g=>g.mass)),optimizer,{substitutionOpportunities:drafts.reduce((n,d)=>n+d.positions.length,0)/drafts.length,noise,phaseSeed,states,shares,edges:allEdges,measurements:measurementsForRepresentative});point=selected.point;representativeSelection=selected.summary;
+  // The invariant flank phase estimate averages observations over disjoint
+  // held-out blocks. Its uncertainty can be smaller than that of one cycle.
+  // Retain the original penalty at the detector floor and for single sources.
+  let phaseNoise:Map<number,number>|undefined;
+  if(refs.length>1&&!useMeasuredBounds&&observation.referencePrefixError>observation.quantizationNoise){
+   phaseNoise=new Map();
+   const originalPhase=new Map(phaseSeed.map(row=>[row.column,row.value]));
+   const selectedPhase=new Map(representativePhaseSeed.map(row=>[row.column,row.value]));
+   for(const [t,window] of flowWindows.entries()){
+    const positions=flankPositions[t],observed=window.observed;
+    const held=(i:number)=>Math.floor(positions[i]/5)%3===2;
+    const blockCount=heldFlankBlocks[t];
+    // Require replicate coverage for the active mixture contrasts before
+    // tightening a phase penalty from the held-out optical error.
+    const contrasts=states[t].reduce((n,group,h)=>n+Math.max(0,group.filter(state=>
+     selectedPhase.get(state.column)!>1e-7*shares[h]).length-1),0);
+    const qualified=blockCount>=Math.max(2,contrasts);
+    if(!qualified)continue;
+    const sharedColumns=window.classes.map(c=>c.column.map((x,k)=>x*regionalResponse(c.reference,positions[k>>2])));
+    const split=(test:boolean)=>{
+     const ids=observed.flatMap((_,i)=>held(i>>2)===test?[i]:[]);
+     return fitGroupedIntensities(sharedColumns.map(c=>ids.map(i=>c[i])),ids.map(i=>observed[i]),
+      window.classes.map(c=>c.reference),shares,robustDelta);
+    };
+    const train=split(false),test=split(true);
+    if(!train.converged||!test.converged)continue;
+    const measurement=Math.max(Math.sqrt(observation.quantizationNoise),cvRmse/Math.sqrt(blockCount));
+    for(const [j,c] of window.classes.entries()){
+     if(shares[c.reference]<=0)continue;
+     const state=states[t][c.reference].find(x=>x.size===c.size)!;
+     const spread=Math.abs(train.weights[j]-test.weights[j])/shares[c.reference];
+     // Precision from the nominal optical fold cannot be transferred
+     // unchanged to a prior which differs between optical models.
+     const opticalSpread=Math.abs(selectedPhase.get(state.column)!-originalPhase.get(state.column)!)/shares[c.reference];
+     const proposal=Math.max(measurement,spread,opticalSpread);
+     if(proposal<noise)phaseNoise.set(state.column,proposal);
+    }
+   }
+  }
+  tick('Selecting parsimonious sequence-flow representative');const selected=selectMarginalRepresentative(program,point,drafts.flatMap(d=>d.groups.filter(g=>g.size!==0).flatMap(g=>g.mass)),optimizer,{substitutionOpportunities:drafts.reduce((n,d)=>n+d.positions.length,0)/drafts.length,noise,phaseNoise,phaseSeed:representativePhaseSeed,states,shares,edges:allEdges,measurements:measurementsForRepresentative});point=selected.point;representativeSelection=selected.summary;
   if(useMeasuredBounds&&allMeasurements.some(m=>!(evaluate(m.total,fitted.x)>1e-7&&evaluate(m.total,point)>1e-7)))
    throw Error('The fitted model has a cycle without positive donor fluorescence.');
   for(const measurement of allMeasurements){

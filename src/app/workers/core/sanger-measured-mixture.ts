@@ -51,7 +51,7 @@ export function prepareMeasuredObservation(refs:Prepared[],control:SangerTrace,s
  const intensity=measuredIntensityResponses(refs,controlCalibration.shares,means,c,amplitudes,controlPositions,1/scale),
   transferByReference=referenceTransfer(intensity.responses,shares,sampleSignal.areas,training,sr.trim,scale,transfer);
  const referencePrefixError=validation.reduce((sum,p)=>{const predicted=[0,1,2,3].map(b=>refs.reduce((n,_,h)=>n+shares[h]*transferByReference.apply(h,p,intensity.responses[h][p])[b],0)),total=predicted.reduce((a,b)=>a+b,0);return sum+predicted.reduce((e,v,b)=>e+(v/Math.max(1e-30,total)-raw[p][b])**2,0);},0)/(4*validation.length),noise=Math.max(quantizationNoise,referencePrefixError),fitDelta=1.5*Math.sqrt(noise);
- return{cr,sr,quality,positions,c,s,raw,noise,means,calibration,shares,start,end,intensity,fitDelta,transferByReference,controlSignal,sampleSignal,noiseCalibration,contrastNoise,referencePrefixError,controlCalibration,trainingPositions:training,validationPositions:validation};
+ return{cr,sr,quality,positions,c,s,raw,noise,means,calibration,shares,start,end,intensity,fitDelta,transferByReference,controlSignal,sampleSignal,noiseCalibration,contrastNoise,quantizationNoise,referencePrefixError,controlCalibration,trainingPositions:training,validationPositions:validation};
 }
 export function fitMeasuredMixture(refs:Prepared[],control:SangerTrace,sample:SangerTrace,settings:SangerAnalysisSettings,progress:(stage:string)=>void,optimizer:SangerLinearOptimizer){
  const {cr,sr,quality,positions,c,s,raw,noise,means,calibration,shares,start,end}=prepareMeasuredObservation(refs,control,sample,settings,progress),observed=positions.flatMap(p=>raw[p]);
