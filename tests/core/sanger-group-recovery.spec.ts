@@ -53,7 +53,7 @@ it('recovers the concrete indel representatives and the observed substitution pr
  panel.benchmarkTruth=parseBenchmarkTruth({recipe:data.recipe,truth:data.truth});
  expect(panel.truthFor(substitution.name,0)?.wt).toBeCloseTo(.83);
  expect(panel.truthFor(substitution.name,0)?.substitution).toBeCloseTo(.17);
- expect(groups.flatMap(g=>g.representative?.events??[]).every(e=>!e.insertedSequence.includes('N'))).toBe(true);
+ expect(groups.flatMap(g=>g.representative?.events??[]).every(e=>typeof e.insertedSequence==='string'&&!e.insertedSequence.includes('N'))).toBe(true);
 },180000);
 
 it('demonstrates that different substitution group recipes can generate identical measured traces',()=>{const {result,candidate,refs}=setup(),r=refs[0],cut=r.cuts[0],before=r.sequence.slice(cut,cut+2),after=before.replace(/[ACGT]/g,b=>b==='A'?'C':'A');r.alleles=[0,1].map(i=>({id:i+1,percent:10,events:[{kind:'substitution' as const,target:0,offset:i,length:1,selectionStart:cut+i,before:before[i],sequence:after[i]}]}));const separate=generateSangerSynth(result,candidate,refs);r.alleles=[{id:1,percent:10,events:[{kind:'substitution',target:0,offset:0,length:2,selectionStart:cut,before,sequence:after}]}];const combined=generateSangerSynth(result,candidate,refs);expect(new Uint8Array(separate.edit)).toEqual(new Uint8Array(combined.edit));expect(separate.truth.filter(t=>t.reference===r.name).map(t=>t.percent)).toEqual([80,10,10]);expect(combined.truth.filter(t=>t.reference===r.name).map(t=>t.percent)).toEqual([90,10]);});

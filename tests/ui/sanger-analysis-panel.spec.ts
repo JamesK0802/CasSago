@@ -31,7 +31,7 @@ it('changing the display window leaves fitted fractions unchanged and exports al
   const cut = Number(panel.references[0].targets);
   const readCut = cut - panel.references[0].sequence.indexOf(panel.control!.sequence);
   const result: SangerAnalysisResult = {
-    method: 'mixture', direction: 'forward', referenceName: panel.references[0].name,
+    method: 'mixture', direction: 'forward', referenceName: panel.references[0].name, synthetic: true,
     sampleName: panel.sample!.name, controlName: panel.control!.name,
     cutPosition: cut, alignmentIdentity: 1, alignment: [], variants: [], warnings: [],
     plots: [panel.control!, panel.sample!].map(trace => plotTrace(trace, readCut, 45, 45)),
