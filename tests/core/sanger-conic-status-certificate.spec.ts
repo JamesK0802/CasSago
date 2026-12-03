@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 async function loadCommon(){await initializeConic({module_or_path:readFileSync('public/vendor/clarabel-faer-0.11.1/clarabel_wasm_bg.wasm')});const o=await loadHighs();o.conic=conic;return o;}
 
 import {selectMarginalRepresentative} from '../../src/app/workers/core/sanger-representative-selection';
-import {VerifiedConicSolver} from '../../src/app/workers/core/sanger-conic-solver';
+import {VerifiedConicSolver,VerifiedInfeasibleConicModel} from '../../src/app/workers/core/sanger-conic-solver';
 import {OptimizationPending,MarginalLinearSolver,validMarginalSolution,type MarginalProgram} from '../../src/app/workers/core/sanger-marginal-lp';
 it('uses a complete original primal/global-dual proof even when the backend stops early',async()=>{
  const optimizer=await loadCommon(),p:MarginalProgram={upper:[2],cost:[-1],rows:[],quadratics:[{name:'unit ball',terms:[[[0,1]]],upper:1}]};
@@ -55,4 +55,25 @@ it.each([false,true])('rechecks the original representative objective after a fi
  expect(Math.abs(result.point[0]-.7)).toBeLessThan(1e-7);
  expect(Math.abs(result.summary.minimum-.75)).toBeLessThan(1e-7);
  expect(Math.abs(result.summary.minimum-result.summary.lower)).toBeLessThan(1e-7);
+});
+
+
+it('certifies a cone contradiction against the relaxed original domain',()=>{
+ const model:MarginalProgram={
+  upper:[2],cost:[0],rows:[{terms:[[0,1]],lower:1,upper:1e30}],
+  quadratics:[{name:'radius',terms:[[[0,1]]],upper:.25}],
+ };
+ const solver=new VerifiedConicSolver(model,{solve:()=>({status:'infeasible',x:[],z:[1,0,0,1,-1]})});
+ try{expect(()=>solver.solve()).toThrow(VerifiedInfeasibleConicModel);}finally{solver.dispose();}
+});
+
+it('rejects an infeasible status without an original-domain contradiction',()=>{
+ const model:MarginalProgram={upper:[2],cost:[0],rows:[
+  {terms:[[0,1]],lower:1,upper:1e30},{terms:[[0,1]],lower:-1e30,upper:1-1e-7},
+ ]};
+ const solver=new VerifiedConicSolver(model,{solve:()=>({status:'infeasible',x:[],z:[1,1,0,0]})});
+ try{
+  expect(()=>solver.solve()).toThrow('did not certify the original model');
+  expect(()=>solver.solve()).not.toThrow(VerifiedInfeasibleConicModel);
+ }finally{solver.dispose();}
 });

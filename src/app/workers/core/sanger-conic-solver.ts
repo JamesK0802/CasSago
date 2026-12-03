@@ -1,6 +1,9 @@
 import type {ConicBatch} from './sanger-conic-batch';
 import {marginalViolation,LP_INFINITY,OptimizationPending,type MarginalProgram,type LinearTerm} from './sanger-marginal-lp';
 export interface SangerConicRuntime {solve:(pointers:Uint32Array,indices:Uint32Array,values:Float64Array,cost:Float64Array,aPointers:Uint32Array,aIndices:Uint32Array,aValues:Float64Array,b:Float64Array,n:number,m:number,cones:string,settings:string)=>any;fallback?:SangerConicRuntime;releaseMemory?:()=>void;linearBatch?:ConicBatch}
+export class VerifiedInfeasibleConicModel extends Error {
+ constructor(message:string,readonly contradiction:number){super(message);}
+}
 /** The same feasible set, represented directly by nonnegative and Euclidean
  * cones. Independently validate the original primal and a repaired conic dual
  * certificate, including all original variable boxes. Solver status alone is
@@ -109,6 +112,45 @@ export class VerifiedConicSolver {
   }
  }
 
+ /** Minimize the original row and cone contradiction over every relaxed box. */
+ private infeasibilityLowerBound(m:ReturnType<VerifiedConicSolver['compile']>,dual:Float64Array){
+  if(!dual.every(Number.isFinite))return NaN;
+  const tolerance=1e-7,gradient=new Float64Array(this.p.upper.length);
+  let constant=0,magnitude=0;
+  const add=(terms:LinearTerm[],multiplier:number)=>{
+   if(!multiplier)return;
+   for(const [i,w] of terms){
+    const term=w*multiplier;
+    gradient[i]+=term;
+    magnitude+=Math.abs(term)*(this.p.upper[i]+tolerance);
+   }
+  };
+  for(let k=0;k<m.zero+m.nonneg;k++){
+   const original=m.originalRows[k],y=dual[k];
+   if(original<0||!y)continue;
+   add(this.p.rows[original].terms,-m.shadowSigns[k]*y);
+   const rhs=-m.b[k]*y,allowance=Math.abs(y)*tolerance;
+   constant+=rhs-allowance;magnitude+=Math.abs(rhs)+allowance;
+  }
+  let k=m.zero+m.nonneg;
+  for(const cone of this.p.quadratics||[]){
+   let head=dual[k++],norm=0;
+   for(const form of cone.terms){
+    const tail=dual[k++];
+    add(form,-tail);
+    norm=Math.hypot(norm,tail);
+   }
+   head=Math.max(head,norm*(1+128*Number.EPSILON*cone.terms.length));
+   const offset=-head*Math.sqrt(cone.upper+tolerance);
+   constant+=offset;magnitude+=Math.abs(offset);
+  }
+  for(let i=0;i<gradient.length;i++){
+   const offset=gradient[i]*(gradient[i]>=0?-tolerance:this.p.upper[i]+tolerance);
+   constant+=offset;magnitude+=Math.abs(offset);
+  }
+  return constant-128*Number.EPSILON*(1+m.rowCount+gradient.length)*(1+magnitude);
+ }
+
  private attempt(terms?:LinearTerm[],maximize=false,equivalentScale?:number,prefetched?:unknown){
   this.retryableCertificate=false;
   if(this.timeLimit===0)throw new OptimizationPending();
@@ -145,7 +187,13 @@ export class VerifiedConicSolver {
   const value=quadraticValue+cost.reduce((s,v,i)=>s+v*(x[m.columns[i]]||0),0),gap=value-lower;this.stats.queries++;this.stats.seconds+=(performance.now()-start)/1000;this.stats.iterations+=result.iterations||0;
   if(!Number.isFinite(violation)||violation>1e-7||!Number.isFinite(gap)||gap< -1e-7||gap>1e-7){
    if(result.status==='max_iterations'&&(result.iterations>=this.iterationLimit||lastTimeLimit>0&&Number.isFinite(lastTimeLimit)&&result.solve_time>=lastTimeLimit*.8)){if(result.iterations>=this.iterationLimit)this.iterationLimit*=2;throw new OptimizationPending();}
-   this.retryableCertificate=Number.isFinite(violation)&&violation<=1e-7&&Number.isFinite(gap);this.stats.maximumRejectedGap=Math.max(this.stats.maximumRejectedGap,Math.abs(gap));throw Error('Conic optimization did not certify the original model: '+result.status+'; violation='+violation+'; primal-dual gap='+gap);
+   this.retryableCertificate=Number.isFinite(violation)&&violation<=1e-7&&Number.isFinite(gap);this.stats.maximumRejectedGap=Math.max(this.stats.maximumRejectedGap,Math.abs(gap));
+   const message='Conic optimization did not certify the original model: '+result.status+'; violation='+violation+'; primal-dual gap='+gap;
+   if(result.status==='infeasible'){
+    const contradiction=this.infeasibilityLowerBound(m,y);
+    if(Number.isFinite(contradiction)&&contradiction>0)throw new VerifiedInfeasibleConicModel(message,contradiction);
+   }
+   throw Error(message);
   }
   // The original feasible primal and independently repaired global dual are
   // the proof. A backend termination label cannot override that certificate.

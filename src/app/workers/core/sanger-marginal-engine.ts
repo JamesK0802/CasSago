@@ -1,4 +1,5 @@
 import {fitGroupedIntensities} from './sanger-grouped-mixture';
+import {VerifiedInfeasibleConicModel} from './sanger-conic-solver';
 import {measuredPhotonBounds} from './sanger-measured-photon-bounds';
 import {emissionUncertainty} from './sanger-emission-uncertainty';
 import {calibrateRegionalResponse} from './sanger-regional-calibration';
@@ -38,16 +39,23 @@ export function marginalInputEvent(ref:Prepared,start:number,end:number,inserted
  * uncertainty. No input allele count, truth, reporting threshold or synth selector
  * enters fitting. A single fitted display proposal is saved per family; further alternatives are lazy. */
 class UnresolvedDonorFluorescence extends Error {}
+class UnresolvedPooledRadiometry extends Error {}
 export function fitMarginalSanger(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer):SangerAnalysisResult{
  try{
   return fitMeasuredDomain(input,progress,optimizer,false);
  }catch(error){
-  if(!(error instanceof UnresolvedDonorFluorescence))throw error;
-  progress('Qualifying an independent measured photon bound');
-  return fitMeasuredDomain(input,progress,optimizer,true);
+  if(error instanceof UnresolvedDonorFluorescence){
+   progress('Qualifying an independent measured photon bound');
+   return fitMeasuredDomain(input,progress,optimizer,true);
+  }
+  if(error instanceof UnresolvedPooledRadiometry){
+   progress('Rechecking a separated measured photon model');
+   return fitMeasuredDomain(input,progress,optimizer,false,true);
+  }
+  throw error;
  }
 }
-function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer,useMeasuredBounds:boolean):SangerAnalysisResult{
+function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optimizer:SangerLinearOptimizer,useMeasuredBounds:boolean,separatedPhotons=false):SangerAnalysisResult{
 
  const optimization:NonNullable<NonNullable<SangerAnalysisResult['diagnostics']>['optimization']>=[],timings:{stage:string;seconds:number}[]=[],started=performance.now();let last=started,stage='Registering measured fluorescence';
  const tick=(next:string)=>{const now=performance.now();if(now>last)timings.push({stage,seconds:(now-last)/1000});last=now;stage=next;progress(next);};
@@ -227,7 +235,7 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
  // Those cycles are invariant-flank evidence, not cut-proximal SNP measurements.
  // Retain their exact origin-flow photons and the same flank RSS confidence rule.
  const firstMeasured=Math.min(...drafts.map(d=>d.positions[0])),allMeasurements:MarginalMeasurement[]=[],localMeasurements:MarginalMeasurement[]=[],localReadCycles=new Set(drafts.flatMap((d,t)=>d.positions.filter(p=>refs.some((r,h)=>{const incoming=t?states[t-1][h].map(s=>s.size):[0];return p>=r.cuts[t]-Math.max(SUB_RADIUS,maxDeletion+3)+Math.min(...incoming)&&p<=r.cuts[t]+Math.max(SUB_RADIUS,maxInsertion+3)+Math.max(...incoming);})))),spectralMeasurements=new Map<number,MarginalMeasurement[]>();
- const absoluteBounds=useMeasuredBounds?measuredPhotonBounds({
+ const absoluteBounds=useMeasuredBounds||separatedPhotons?measuredPhotonBounds({
   controlStrength:observation.controlSignal.strength,sampleAreas:observation.sampleSignal.areas,
   sampleTrim:observation.sr.trim,gains:calibration.gains,trainingPositions:observation.trainingPositions,
   validationPositions:observation.validationPositions,expectedTotal:p=>shares.reduce((sum,share,h)=>{
@@ -272,7 +280,44 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
  }
  if(useMeasuredBounds)uncertainEmission.tighten();
  photons.clear();intensityFloor.clear();
- const tolerance=simultaneousResidualLimit(noise,4*localMeasurements.length);for(const m of localMeasurements)for(let b=0;b<4;b++){row([...m.forms[b],...m.total.map(([i,w])=>[i,-w*(m.observed[b]-tolerance)]as LinearTerm)],0,LP_INFINITY);row([...m.forms[b],...m.total.map(([i,w])=>[i,-w*(m.observed[b]+tolerance)]as LinearTerm)],-LP_INFINITY,0);}
+ const tolerance=simultaneousResidualLimit(noise,4*localMeasurements.length);
+ const radiometry=new Map<number,{fixed:number[];fixedTotal:number;scale:number}>();
+ const earliest=separatedPhotons?refs.map(r=>r.cuts[0]-Math.max(SUB_RADIUS,maxDeletion+3)):[];
+ for(const m of localMeasurements){
+  const p=m.position,q=phaseNeighbor(p,calibration.lag),seen=Math.max(p,q);
+  const active=earliest.flatMap((start,h)=>seen>=start?[h]:[]);
+  const bounds=active.length===1&&shares[active[0]]>0?absoluteBounds?.at(p):undefined;
+  if(bounds){
+   const fixed=[0,0,0,0];
+   for(let h=0;h<refs.length;h++){
+    if(seen>=earliest[h])continue;
+    const dye=mixPhase(emit(h,0,p),emit(h,0,q),calibration.lag);
+    for(let b=0;b<4;b++)fixed[b]+=shares[h]*dye[b];
+   }
+   const fixedTotal=fixed.reduce((sum,value)=>sum+value,0),lower=bounds[0]-fixedTotal,upper=bounds[1]-fixedTotal;
+   // The fixed reference has not reached an eligible edit at either lag
+   // coordinate. If D is the modeled active donor total, one scale v satisfies
+   // v=D/(observed total-fixed total). Bound v using the entire paired interval.
+   if(lower>1e-7&&Number.isFinite(upper)&&upper>=lower){
+    const maxDonor=m.total.reduce((sum,[i,w])=>sum+Math.max(0,w)*program.upper[i],-fixedTotal);
+    const scale=variable(Math.max(0,maxDonor)/lower);
+    row([[scale,upper],...m.total.map(([i,w])=>[i,-w] as LinearTerm)],-fixedTotal,LP_INFINITY);
+    row([[scale,lower],...m.total.map(([i,w])=>[i,-w] as LinearTerm)],-LP_INFINITY,-fixedTotal);
+    radiometry.set(p,{fixed,fixedTotal,scale});
+   }
+  }
+  const physicalFit=radiometry.get(p);
+  for(let b=0;b<4;b++)for(const sign of [-1,1]){
+   const fraction=m.observed[b]+sign*tolerance;
+   const terms=[...m.forms[b],...m.total.map(([i,w])=>[i,-w*fraction] as LinearTerm)];
+   // All four channels use the same scale; an independent dye scale would
+   // remove real spectral constraints from the edited component.
+   const offset=physicalFit?physicalFit.fixed[b]-fraction*physicalFit.fixedTotal:0;
+   if(physicalFit)terms.push([physicalFit.scale,offset]);
+   row(terms,sign<0?offset:-LP_INFINITY,sign<0?LP_INFINITY:offset);
+  }
+ }
+ if(separatedPhotons&&!radiometry.size)throw Error('No independently bounded photon separation is available for the conflicting pooled model.');
  // A regression confidence region uses all raw flank residuals. Unlike an
  // unjustified per-peak maximum, it permits the isolated errors present in
  // measured reads without deleting them or changing the held-out QC rule.
@@ -353,9 +398,16 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
     // Large zero-face proposals pay a second factorization before reaching
     // the original solve. Use the certificate from that original solve first
     // and keep the feasible zero-face proposal as a recovery path.
-    if(!large)throw error;
-    fitted=zeroDeparture();
-    if(!fitted)throw error;
+    if(large)fitted=zeroDeparture();
+    if(!fitted){
+     // Do not add a cycle-specific radiometric degree of freedom when the
+     // independent WT prefix already agrees at the detector quantization floor.
+     if(!useMeasuredBounds&&!separatedPhotons&&refs.length>1&&
+        observation.referencePrefixError>observation.quantizationNoise&&error instanceof VerifiedInfeasibleConicModel){
+      throw new UnresolvedPooledRadiometry(error.message,{cause:error});
+     }
+     throw error;
+    }
     shadow=[];planes=[];minimumLower=0;
    }finally{direct.dispose();}
   }
@@ -426,10 +478,15 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
    throw Error('The fitted model has a cycle without positive donor fluorescence.');
   for(const measurement of allMeasurements){
    const denominator=evaluate(measurement.total,point);
+   const fit=radiometry.get(measurement.position);
+   const scale=fit?point[fit.scale]:1;
+   const predictedTotal=fit?denominator+(scale-1)*fit.fixedTotal:denominator;
+   if(fit&&(!(scale>0)||!(predictedTotal>1e-7)))throw Error('The separated model has no positive photon total.');
    let positionError=0;
    for(let base=0;base<4;base++){
     const observed=measurement.observed[base];
-    const prediction=evaluate(measurement.forms[base],point)/denominator;
+    const photon=evaluate(measurement.forms[base],point);
+    const prediction=(fit?photon+(scale-1)*fit.fixed[base]:photon)/predictedTotal;
     const error=(observed-prediction)**2;
     squaredError+=error;
     positionError+=error;
@@ -456,6 +513,7 @@ function fitMeasuredDomain(input:SignalPathInput,progress:(s:string)=>void,optim
  const rmse=Math.sqrt(squaredError/Math.max(1,signalRows));const aliases=observation.controlCalibration.aliasedReferences;
  annotations.forEach((annotation,h)=>annotation.estimable=passesChecks&&!aliases[h]);
  const warnings=['Fitted proportions and representative sequences. Select a group to calculate its uncertainty ranges.'];
+ if(radiometry.size)warnings.push('Measured photon intervals separate the edited and unchanged reference signals where only one reference can be edited.');
  refs.forEach((ref,h)=>{
   if(aliases[h])warnings.push(ref.name+': The calibrated WT response matches another reference. Individual control abundance is unresolved.');
  });
